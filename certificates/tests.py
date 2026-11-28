@@ -105,21 +105,15 @@ class RegistrarCertificateIssueTests(TestCase):
         self.assertEqual(response.data[0]['semester'], 1)
         self.assertEqual(response.data[0]['gpa'], 3.0)
         self.assertEqual(response.data[0]['cgpa'], 3.0)
-        self.assertEqual(len(response.data[0]['courses']), 2)
+        self.assertEqual(len(response.data[0]['courses']), 1)
 
         released_course = next(
             course for course in response.data[0]['courses']
             if course['course_id'] == self.enrollment.course_id
         )
-        pending_course = next(
-            course for course in response.data[0]['courses']
-            if course['course_id'] == other_enrollment.course_id
-        )
         self.assertEqual(released_course['score'], 72.0)
         self.assertEqual(released_course['score_possible'], 100.0)
         self.assertEqual(released_course['gpa'], 3.0)
-        self.assertIsNone(pending_course['score'])
-        self.assertEqual(pending_course['grade'], 'Not issued')
 
     def test_course_certificate_service_builds_a_pdf(self):
         generated = certificate_service.generate_course_certificate(self.student, self.enrollment)
@@ -142,7 +136,10 @@ class RegistrarCertificateIssueTests(TestCase):
         self.client.force_authenticate(self.registrar)
         issued = self.client.post(endpoint, format='json')
         self.assertEqual(issued.status_code, 201)
-        self.assertTrue(Certificate.objects.get(enrollment=self.enrollment).is_published)
+        certificate = Certificate.objects.get(enrollment=self.enrollment)
+        self.assertTrue(certificate.is_published)
+        self.assertEqual(certificate.semester_gpa_snapshot, 4.00)
+        self.assertEqual(certificate.cgpa_snapshot, 4.00)
 
         self.client.force_authenticate(self.student_user)
         visible = self.client.get('/api/certificates/')
@@ -153,3 +150,12 @@ class RegistrarCertificateIssueTests(TestCase):
         self.assertEqual(visible.data[0]['gpa'], 4.0)
         self.assertEqual(visible.data[0]['cgpa'], 4.0)
         self.assertEqual(visible.data[0]['department'], 'Computer Science')
+
+        self.student.current_semester = 4
+        self.student.year = 2
+        self.student.save(update_fields=['current_semester', 'year'])
+        archived = self.client.get('/api/certificates/')
+        self.assertEqual(archived.data[0]['year'], 1)
+        self.assertEqual(archived.data[0]['semester'], 1)
+        self.assertEqual(archived.data[0]['gpa'], 4.0)
+        self.assertEqual(archived.data[0]['cgpa'], 4.0)

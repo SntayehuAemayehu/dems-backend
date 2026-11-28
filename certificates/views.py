@@ -10,6 +10,7 @@ from .serializers import CertificateSerializer
 from services.certificate_service import certificate_service
 from courses.models import Enrollment
 from django.utils import timezone
+from decimal import Decimal
 
 
 class MyCertificatesView(APIView):
@@ -79,6 +80,35 @@ class RegistrarGenerateCertificateView(APIView):
             return Response(serializer.data)
 
         result = certificate_service.generate_course_certificate(enrollment.student, enrollment)
+        released_enrollments = list(
+            enrollment.student.enrollments.filter(
+                status='COMPLETED',
+                result_sent_to_registrar=True,
+                percentage_score__isnull=False,
+            ).select_related('course')
+        )
+        term_enrollments = [
+            item for item in released_enrollments
+            if item.course.year == enrollment.course.year
+            and str(item.course.semester) == str(enrollment.course.semester)
+            and item.course.academic_year == enrollment.course.academic_year
+        ]
+
+        def weighted_gpa(enrollments):
+            quality_points = Decimal('0.00')
+            credits = 0
+            for item in enrollments:
+                credit_hours = item.course.credit_hours or 0
+                if credit_hours <= 0:
+                    continue
+                grade_points = certificate_service._grade_calculation(item)['gpa']
+                quality_points += Decimal(str(grade_points)) * credit_hours
+                credits += credit_hours
+            return (
+                (quality_points / Decimal(credits)).quantize(Decimal('0.01'))
+                if credits else None
+            )
+
         if certificate is None:
             certificate = Certificate(
                 student=enrollment.student,
@@ -90,6 +120,11 @@ class RegistrarGenerateCertificateView(APIView):
             certificate.certification_id = result['certification_id']
         certificate.issued_at = timezone.now()
         certificate.is_published = True
+        certificate.academic_year_snapshot = enrollment.course.academic_year
+        certificate.year_snapshot = enrollment.course.year
+        certificate.semester_snapshot = str(enrollment.course.semester)
+        certificate.semester_gpa_snapshot = weighted_gpa(term_enrollments)
+        certificate.cgpa_snapshot = weighted_gpa(released_enrollments)
         certificate.pdf_file.save(result['filename'], ContentFile(result['pdf']), save=False)
         certificate.save()
 

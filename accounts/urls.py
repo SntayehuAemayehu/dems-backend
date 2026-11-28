@@ -3,12 +3,14 @@
 from django.urls import path
 from . import views
 from .views import FaceEnrollmentView, FaceEnrollmentStatusView,AdminResetFaceView
+from .semester_registration import StudentSemesterRegistrationView
 urlpatterns = [
     # Auth endpoints
     path('register/', views.RegisterView.as_view(), name='register'),
     path('login/', views.LoginView.as_view(), name='login'),
     path('profile/', views.UserProfileView.as_view(), name='profile'),
     path('profile/student/', views.StudentProfileView.as_view(), name='student-profile'),
+    path('semester-registration/', StudentSemesterRegistrationView.as_view(), name='semester-registration'),
     path('profile/teacher/', views.TeacherProfileView.as_view(), name='teacher-profile'),
     path('change-password/', views.ChangePasswordView.as_view(), name='change-password'),
     # Department endpoints

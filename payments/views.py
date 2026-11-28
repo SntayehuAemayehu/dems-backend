@@ -25,7 +25,7 @@ from django.conf import settings
 from django.shortcuts import redirect
 from .models import PaymentProof, Invoice, PaymentTransaction, PaymentRollback
 from .serializers import PaymentProofSerializer, InvoiceSerializer
-from accounts.models import StudentProfile, Department
+from accounts.models import StudentProfile, Department, RegistrationConfig
 from notifications.utils import send_notification
 from analytics.models import SystemConfig, FeeStructure
 import logging
@@ -37,10 +37,24 @@ from django.http import JsonResponse
 import json
 logger = logging.getLogger(__name__)
 
-def payment_submission_block_reason(student):
-    """Allow repeated payments; only block while one proof is still pending."""
-    if PaymentProof.objects.filter(student=student, status='PENDING').exists():
+def payment_submission_block_reason(student, semester=None, academic_year=None):
+    """Block duplicate submissions while a proof or transaction is pending."""
+    proofs = PaymentProof.objects.filter(
+        student=student,
+        status__in=('PENDING', 'VERIFIED'),
+        is_rolled_back=False,
+    )
+    if semester and academic_year:
+        proofs = proofs.filter(
+            payment_type='SEMESTER',
+            semester=semester,
+            academic_year=academic_year,
+        )
+    if proofs.exists():
         return 'A payment proof is already pending verification.'
+
+    if PaymentTransaction.objects.filter(student=student, status='PENDING').exists():
+        return 'A payment transaction is still pending.'
 
     return None
 
@@ -57,7 +71,22 @@ class PaymentEligibilityView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        reason = payment_submission_block_reason(student)
+        semester = request.query_params.get('semester')
+        academic_year = request.query_params.get('academic_year')
+        reason = payment_submission_block_reason(student, semester, academic_year)
+        config = RegistrationConfig.objects.filter(is_active=True).order_by('-created_at').first()
+        if (
+            reason is None
+            and config
+            and semester == config.semester
+            and academic_year == config.academic_year
+            and not (
+                config.registration_start_date
+                <= timezone.localdate()
+                <= config.registration_end_date
+            )
+        ):
+            reason = 'Semester payment is outside the configured registration dates.'
         return Response({'can_submit': reason is None, 'reason': reason or ''})
 
 
@@ -275,6 +304,20 @@ class PaymentInitializeView(APIView):
         method = get_payment_method(method_id)
         if not method:
             return Response({'error': 'Payment method not found'}, status=400)
+
+        config = RegistrationConfig.objects.filter(
+            is_active=True,
+        ).order_by('-created_at').first()
+        block_reason = payment_submission_block_reason(
+            student,
+            config.semester if config else None,
+            config.academic_year if config else None,
+        )
+        if block_reason:
+            return Response(
+                {'error': block_reason, 'status': 'PENDING'},
+                status=status.HTTP_409_CONFLICT,
+            )
         
         # ✅ FIX: Remove 'amount' and 'method' from data so they don't get passed twice
         extra_kwargs = {k: v for k, v in request.data.items() if k not in ['amount', 'method']}
@@ -449,6 +492,31 @@ class PaymentProofUploadView(APIView):
             payment_type = request.data.get('payment_type', 'SEMESTER')
             semester = request.data.get('semester', '')
             academic_year = request.data.get('academic_year', '')
+
+            if payment_type == 'SEMESTER':
+                config = RegistrationConfig.objects.filter(
+                    is_active=True,
+                ).order_by('-created_at').first()
+                if config:
+                    semester = semester or config.semester
+                    academic_year = academic_year or config.academic_year
+                    if (
+                        semester != config.semester
+                        or academic_year != config.academic_year
+                    ):
+                        return Response(
+                            {'error': 'Payment must match the currently open semester.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if not (
+                        config.registration_start_date
+                        <= timezone.localdate()
+                        <= config.registration_end_date
+                    ):
+                        return Response(
+                            {'error': 'Semester payment is outside the configured registration dates.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
             
             if not transaction_id or not amount or not transaction_date:
                 return Response(
@@ -466,7 +534,11 @@ class PaymentProofUploadView(APIView):
             
             with transaction.atomic():
                 student = StudentProfile.objects.select_for_update().get(pk=student.pk)
-                block_reason = payment_submission_block_reason(student)
+                block_reason = payment_submission_block_reason(
+                    student,
+                    semester if payment_type == 'SEMESTER' else None,
+                    academic_year if payment_type == 'SEMESTER' else None,
+                )
                 if block_reason:
                     return Response(
                         {'error': block_reason},

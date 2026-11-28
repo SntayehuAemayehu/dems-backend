@@ -201,16 +201,40 @@ class ChapaMethod(BasePaymentMethod):
                 logger.error(f"❌ Chapa verify failed: {response.text[:500]}")
                 return {
                     'success': False,
-                    'status': 'FAILED',
+                    'status': 'ERROR',
                     'message': data.get('message', 'Verification failed')
                 }
 
             # Chapa's verify response: data['status'] = 'success', data['data']['status'] = 'success'
             chapa_status = data.get('data', {}).get('status')
             if data.get('status') != 'success' or chapa_status != 'success':
+                normalized_status = str(chapa_status or '').lower()
+                terminal_status = {
+                    'failed': 'FAILED',
+                    'cancelled': 'CANCELLED',
+                    'canceled': 'CANCELLED',
+                    'expired': 'FAILED',
+                }.get(normalized_status)
+                if terminal_status:
+                    transaction = PaymentTransaction.objects.filter(
+                        tx_ref=transaction_id,
+                        status='PENDING',
+                    ).first()
+                    if transaction:
+                        transaction.status = terminal_status
+                        transaction.response_data = {
+                            **(transaction.response_data or {}),
+                            'verification_status': normalized_status,
+                            'verification_data': data.get('data', {}),
+                        }
+                        transaction.save(update_fields=[
+                            'status',
+                            'response_data',
+                            'updated_at',
+                        ])
                 return {
                     'success': False,
-                    'status': chapa_status.upper() if chapa_status else 'FAILED',
+                    'status': chapa_status.upper() if chapa_status else 'ERROR',
                     'message': f"Payment not successful (Chapa status: {chapa_status})"
                 }
 

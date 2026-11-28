@@ -62,10 +62,12 @@ class CertificateService:
             and item.status == 'COMPLETED'
             and item.result_sent_to_registrar
         ]
-        semester = str(student.current_semester).strip()
+        semester = str(enrollment.course.semester).strip()
         semester_gpa = self._weighted_gpa([
             item for item in released_enrollments
-            if str(item.course.semester).strip() == semester
+            if item.course.year == enrollment.course.year
+            and str(item.course.semester).strip() == semester
+            and item.course.academic_year == enrollment.course.academic_year
         ])
         cgpa = self._weighted_gpa(released_enrollments)
 

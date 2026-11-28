@@ -50,10 +50,11 @@ class StartExamViewTests(TestCase):
             end_time=timezone.now() + timezone.timedelta(hours=1),
             is_published=True,
         )
-        Enrollment.objects.create(
+        self.enrollment = Enrollment.objects.create(
             student=self.student,
             course=self.course,
             status='ACTIVE',
+            percentage_score=0,
         )
         Question.objects.create(
             exam=self.exam,
@@ -76,6 +77,24 @@ class StartExamViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('attempt_id', response.data)
         self.assertEqual(response.data['questions'][0]['text'], 'Test question')
+
+    def test_start_exam_rejects_enrollment_without_a_recorded_grade(self):
+        self.enrollment.percentage_score = None
+        self.enrollment.save(update_fields=['percentage_score'])
+
+        response = self.client.post(f'/api/exams/{self.exam.id}/start/')
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('numeric course grade', response.data['error'])
+
+    def test_zero_course_grade_is_eligible_for_exam_access(self):
+        self.enrollment.percentage_score = 0
+        self.enrollment.save(update_fields=['percentage_score'])
+
+        response = self.client.post(f'/api/exams/{self.exam.id}/start/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('attempt_id', response.data)
 
     def test_student_exam_list_includes_published_enrolled_course_exam(self):
         response = self.client.get('/api/exams/')

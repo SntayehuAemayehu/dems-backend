@@ -4,6 +4,7 @@ from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin, BaseU
 from django.db import models
 from django.utils import timezone
 from django.conf import settings 
+from decimal import Decimal
 
 class UserManager(BaseUserManager):
     def create_user(self, email, password=None, **extra_fields):
@@ -156,26 +157,57 @@ class StudentProfile(AskMixin, models.Model):
         
         enrollments = Enrollment.objects.filter(
             student=self,
-            status='COMPLETED'
-        )
-        
-        total_grade_points = 0
+            status='COMPLETED',
+            percentage_score__isnull=False,
+        ).select_related('course')
+
+        total_quality_points = Decimal('0.00')
         total_credits = 0
         
         for enrollment in enrollments:
-            if enrollment.grade_points and enrollment.course.credit_hours:
-                gpa = float(enrollment.grade_points)
-                credits = enrollment.course.credit_hours
-                total_grade_points += gpa * credits
-                total_credits += credits
+            credits = enrollment.course.credit_hours or 0
+            if credits <= 0:
+                continue
+            total_quality_points += Decimal(str(enrollment.grade_points)) * credits
+            total_credits += credits
         
         if total_credits > 0:
-            self.cgpa = Decimal(str(total_grade_points / total_credits))
+            self.cgpa = (
+                total_quality_points / Decimal(total_credits)
+            ).quantize(Decimal('0.01'))
         else:
             self.cgpa = Decimal('0.00')
-        
-        self.save()
+        self.total_credits = total_credits
+        self.save(update_fields=['cgpa', 'total_credits'])
         return self.cgpa
+
+    def calculate_semester_gpa(self, year=None, semester=None):
+        from courses.models import Enrollment
+
+        if year is None:
+            year = self.get_current_year() or self.year
+        if semester is None:
+            semester = '1' if self.current_semester % 2 else '2'
+
+        enrollments = Enrollment.objects.filter(
+            student=self,
+            status='COMPLETED',
+            percentage_score__isnull=False,
+            course__year=year,
+            course__semester=str(semester),
+        ).select_related('course')
+        quality_points = Decimal('0.00')
+        total_credits = 0
+        for enrollment in enrollments:
+            credits = enrollment.course.credit_hours or 0
+            if credits <= 0:
+                continue
+            quality_points += Decimal(str(enrollment.grade_points)) * credits
+            total_credits += credits
+
+        if not total_credits:
+            return Decimal('0.00')
+        return (quality_points / Decimal(total_credits)).quantize(Decimal('0.01'))
     
     # ✅ FIXED: This function is now properly inside the StudentProfile class
     def get_overall_grade_summary(self):
@@ -289,6 +321,41 @@ class RegistrationConfig(models.Model):
     
     def __str__(self):
         return f"{self.academic_year} - Semester {self.semester}"
+
+
+class StudentSemesterRegistration(models.Model):
+    student = models.ForeignKey(
+        StudentProfile,
+        on_delete=models.CASCADE,
+        related_name='semester_registrations',
+    )
+    payment_proof = models.ForeignKey(
+        'payments.PaymentProof',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='semester_registrations',
+    )
+    academic_year = models.CharField(max_length=10)
+    semester = models.CharField(max_length=2)
+    year_of_study = models.PositiveSmallIntegerField()
+    current_semester = models.PositiveSmallIntegerField()
+    cgpa_at_registration = models.DecimalField(max_digits=3, decimal_places=2)
+    is_retake = models.BooleanField(default=False)
+    registered_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-registered_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['student', 'academic_year', 'semester'],
+                name='uniq_student_term_reg',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.student} - {self.academic_year} Semester {self.semester}"
+
 
 # Add to your models.py
 # accounts/models.py - UPDATE PasswordResetOTP

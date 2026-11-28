@@ -24,7 +24,7 @@ class CourseMaterialSerializer(serializers.ModelSerializer):
             'id', 'course', 'title', 'description', 'material_type', 
             'file', 'file_url', 'file_extension', 'is_video',
             'video_duration', 'uploaded_by', 'uploaded_by_name', 'uploaded_at',
-            'video_embed_url'
+            'video_embed_url', 'is_visible'
         ]
         read_only_fields = ['uploaded_at']
     
@@ -55,7 +55,7 @@ class CourseSerializer(serializers.ModelSerializer):
     department_name = serializers.SerializerMethodField()
     enrolled_count = serializers.IntegerField(read_only=True)
     is_enrolled = serializers.SerializerMethodField()
-    materials = CourseMaterialSerializer(many=True, read_only=True)
+    materials = serializers.SerializerMethodField()
     assignments_count = serializers.SerializerMethodField()
 
     class Meta:
@@ -120,6 +120,13 @@ class CourseSerializer(serializers.ModelSerializer):
 
     def get_assignments_count(self, obj):
         return obj.assignments.count()
+
+    def get_materials(self, obj):
+        materials = obj.materials.all()
+        request = self.context.get('request')
+        if request and getattr(request.user, 'role', None) == 'STUDENT':
+            materials = materials.filter(is_visible=True)
+        return CourseMaterialSerializer(materials, many=True, context=self.context).data
 
 
 class EnrollmentSerializer(serializers.ModelSerializer):

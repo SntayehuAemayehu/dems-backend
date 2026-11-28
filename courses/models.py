@@ -110,6 +110,7 @@ class CourseMaterial(AskMixin, models.Model):
     file = models.FileField(upload_to='course_materials/')
     video_duration = models.IntegerField(blank=True, null=True, help_text="Duration in seconds")
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+    is_visible = models.BooleanField(default=True)
     uploaded_at = models.DateTimeField(auto_now_add=True)
     
     class Meta:
@@ -154,6 +155,7 @@ class Enrollment(AskMixin, models.Model):
     percentage_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     total_marks_obtained = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     total_marks_possible = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    assessment_grade_overrides = models.JSONField(default=dict, blank=True)
     
     result_submitted_to_department = models.BooleanField(default=False)
     result_submitted_at = models.DateTimeField(null=True, blank=True)
@@ -187,17 +189,18 @@ class Enrollment(AskMixin, models.Model):
         """Calculate letter grade based on percentage_score"""
         from utils.grading import calculate_grade
         
-        if self.percentage_score is None or self.percentage_score == 0:
+        if self.percentage_score is None:
             self.grade_letter = 'NON'
-            self.grade_points = 0
+            self.grade_points = Decimal('0.00')
             self.save()
             return {'letter': 'NON', 'gpa': 0.0}
         
-        percentage = float(self.percentage_score)
-        grade_info = calculate_grade(percentage)
+        grade_info = calculate_grade(self.percentage_score)
         self.grade_letter = grade_info['letter']
         self.grade_points = grade_info['gpa']
         self.save()
+        if self.status == 'COMPLETED':
+            self.student.update_cgpa()
         return grade_info
     
     # backend/courses/models.py
@@ -209,7 +212,12 @@ class Enrollment(AskMixin, models.Model):
         from exams.models import ExamAttempt
         from courses.models import AssignmentSubmission
         from utils.grading import calculate_grade
-        from decimal import Decimal
+
+        original_grade_state = (
+            self.status,
+            self.percentage_score,
+            self.grade_points,
+        )
         
         # 1. Get all exam attempts for this course (must be GRADED)
         exam_attempts = ExamAttempt.objects.filter(
@@ -232,40 +240,108 @@ class Enrollment(AskMixin, models.Model):
         total_obtained = Decimal('0')
         total_possible = Decimal('0')
         has_graded_items = False
+        category_totals = {
+            category: {'obtained': Decimal('0'), 'possible': Decimal('0')}
+            for category in ('quiz', 'mid', 'final', 'assignment')
+        }
+        exam_categories = {
+            'QUIZ': 'quiz',
+            'MID': 'mid',
+            'MIDTERM': 'mid',
+            'FINAL': 'final',
+        }
         
         # Check if all exams are graded
         graded_exam_ids = set(attempt.exam_id for attempt in exam_attempts)
-        all_exam_ids = set(exam.id for exam in all_exams)
-        all_exams_graded = len(graded_exam_ids) == len(all_exam_ids) if all_exams else True
+        cleared_categories = {
+            category
+            for category, override in self.assessment_grade_overrides.items()
+            if override.get('cleared') is True
+        }
+        overridden_categories = set(self.assessment_grade_overrides) - cleared_categories
+        all_exams_graded = all(
+            exam_categories.get(exam.exam_type) not in cleared_categories
+            and (
+                exam.id in graded_exam_ids
+                or exam_categories.get(exam.exam_type) in overridden_categories
+            )
+            for exam in all_exams
+        )
         
         # Check if all assignments are graded
         graded_assignment_ids = set(sub.assignment_id for sub in assignment_submissions)
-        all_assignment_ids = set(ass.id for ass in all_assignments)
-        all_assignments_graded = len(graded_assignment_ids) == len(all_assignment_ids) if all_assignments else True
+        all_assignments_graded = all(
+            'assignment' not in cleared_categories
+            and (
+                assignment.id in graded_assignment_ids
+                or 'assignment' in overridden_categories
+            )
+            for assignment in all_assignments
+        )
         
         # 4. Calculate totals ONLY from graded items
         for attempt in exam_attempts:
             if attempt.score is not None:
+                category = exam_categories.get(attempt.exam.exam_type)
+                possible = Decimal(str(attempt.total_marks or attempt.exam.total_marks or 0))
+                if category:
+                    category_totals[category]['obtained'] += Decimal(str(attempt.score))
+                    category_totals[category]['possible'] += possible
                 total_obtained += Decimal(str(attempt.score))
-                total_possible += Decimal(str(attempt.total_marks or 0))
+                total_possible += possible
                 has_graded_items = True
         
         for submission in assignment_submissions:
             if submission.marks_obtained is not None:
+                possible = Decimal(str(submission.assignment.total_marks or 0))
+                category_totals['assignment']['obtained'] += Decimal(str(submission.marks_obtained))
+                category_totals['assignment']['possible'] += possible
                 total_obtained += Decimal(str(submission.marks_obtained))
-                total_possible += Decimal(str(submission.assignment.total_marks or 0))
+                total_possible += possible
                 has_graded_items = True
+
+        for category, override in self.assessment_grade_overrides.items():
+            if category not in category_totals:
+                continue
+            original = category_totals[category]
+            if override.get('cleared') is True:
+                total_obtained -= original['obtained']
+                total_possible -= original['possible']
+                category_totals[category] = {
+                    'obtained': Decimal('0'),
+                    'possible': Decimal('0'),
+                }
+                continue
+
+            override_obtained = Decimal(str(override['obtained']))
+            override_possible = Decimal(str(override['possible']))
+            total_obtained += override_obtained - original['obtained']
+            total_possible += override_possible - original['possible']
+            category_totals[category] = {
+                'obtained': override_obtained,
+                'possible': override_possible,
+            }
+
+        has_graded_items = any(
+            values['possible'] > 0
+            for values in category_totals.values()
+        )
         
         # 5. Update the marks totals
         self.total_marks_obtained = total_obtained if has_graded_items else None
         self.total_marks_possible = total_possible if has_graded_items else None
         
         # 6. CRITICAL FIX: Only calculate the FINAL GRADE if ALL items are graded AND total_possible > 0
-        if all_exams_graded and all_assignments_graded and total_possible > 0:
+        if (
+            all_exams_graded
+            and all_assignments_graded
+            and total_possible > 0
+            and not cleared_categories
+        ):
             percentage = (total_obtained / total_possible) * Decimal('100')
             self.percentage_score = percentage
             
-            grade_info = calculate_grade(float(percentage))
+            grade_info = calculate_grade(percentage)
             self.grade_letter = grade_info['letter']
             self.grade_points = grade_info['gpa']
             
@@ -273,18 +349,29 @@ class Enrollment(AskMixin, models.Model):
             if self.status != 'COMPLETED':
                 self.status = 'COMPLETED'
         else:
-            # ✅ SAFETY NET: If data is missing, DON'T reset the grade to F.
-            # Just keep it as ACTIVE if it was active.
-            if self.status == 'COMPLETED' and not has_graded_items:
+            if cleared_categories:
+                if self.status == 'COMPLETED':
+                    self.status = 'ACTIVE'
+                self.percentage_score = None
+                self.grade_letter = 'NON'
+                self.grade_points = Decimal('0.00')
+            elif self.status == 'COMPLETED' and not has_graded_items:
                 self.status = 'ACTIVE'
-            
-            # Only clear the grade if it was previously an F and we now have no data
-            if not has_graded_items and self.grade_letter == 'F':
                 self.percentage_score = None
                 self.grade_letter = 'NON'
                 self.grade_points = Decimal('0.00')
         
         self.save()
+        updated_grade_state = (
+            self.status,
+            self.percentage_score,
+            self.grade_points,
+        )
+        if (
+            updated_grade_state != original_grade_state
+            and (original_grade_state[0] == 'COMPLETED' or self.status == 'COMPLETED')
+        ):
+            self.student.update_cgpa()
         return self
     def get_grade_summary(self):
         """Get complete grade summary for this enrollment"""

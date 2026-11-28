@@ -1,4 +1,5 @@
 from unittest.mock import Mock, patch
+from decimal import Decimal
 
 import requests
 from django.test import TestCase
@@ -124,6 +125,71 @@ class StudentCourseContentTests(TestCase):
             self.assignment.id,
             [assignment['id'] for assignment in assignments_response.data],
         )
+
+    def test_hidden_course_material_is_not_returned_to_students(self):
+        self.material.is_visible = False
+        self.material.save(update_fields=['is_visible'])
+
+        materials_response = self.client.get(
+            f'/api/courses/student/{self.course.id}/materials/'
+        )
+        general_materials_response = self.client.get(
+            f'/api/courses/{self.course.id}/materials/'
+        )
+        course_response = self.client.get(f'/api/courses/{self.course.id}/')
+        direct_material_response = self.client.get(
+            f'/api/courses/materials/{self.material.id}/'
+        )
+
+        self.assertEqual(materials_response.status_code, 200)
+        self.assertEqual(
+            materials_response.data.get('results', materials_response.data),
+            [],
+        )
+        self.assertEqual(general_materials_response.status_code, 200)
+        self.assertEqual(
+            general_materials_response.data.get('results', general_materials_response.data),
+            [],
+        )
+        self.assertNotIn(self.material.id, [
+            item['id'] for item in course_response.data['materials']
+        ])
+        self.assertEqual(direct_material_response.status_code, 404)
+
+    def test_course_teacher_can_hide_and_unhide_material(self):
+        teacher = User.objects.create_user(
+            email='material-teacher@example.com',
+            password='test-password',
+            full_name='Course Teacher',
+            role='TEACHER',
+        )
+        self.course.instructor = teacher
+        self.course.save(update_fields=['instructor'])
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(user=teacher)
+
+        hidden = teacher_client.patch(
+            f'/api/courses/materials/{self.material.id}/',
+            {'is_visible': False},
+            format='json',
+        )
+        self.assertEqual(hidden.status_code, 200)
+        self.assertFalse(hidden.data['is_visible'])
+        hidden_materials = self.client.get(
+            f'/api/courses/student/{self.course.id}/materials/'
+        ).data
+        self.assertEqual(
+            hidden_materials.get('results', hidden_materials),
+            [],
+        )
+
+        visible = teacher_client.patch(
+            f'/api/courses/materials/{self.material.id}/',
+            {'is_visible': True},
+            format='json',
+        )
+        self.assertEqual(visible.status_code, 200)
+        self.assertTrue(visible.data['is_visible'])
 
     def test_enrollment_request_activates_existing_pending_enrollment(self):
         self.student.department = self.department.name
@@ -270,6 +336,211 @@ class TeacherCourseGradesTests(TestCase):
         self.assertEqual(student_grade['total_marks_possible'], 320.0)
         self.assertEqual(student_grade['percentage'], 56.56)
         self.assertEqual(student_grade['grade_letter'], 'C')
+
+    def test_assigned_teacher_can_edit_a_category_result(self):
+        exam = Exam.objects.create(
+            course=self.course,
+            title='Mid exam',
+            exam_type='MID',
+            created_by=self.teacher,
+            start_time=timezone.now() - timezone.timedelta(hours=2),
+            end_time=timezone.now() - timezone.timedelta(hours=1),
+            total_marks=100,
+        )
+        ExamAttempt.objects.create(
+            student=self.student,
+            exam=exam,
+            status='GRADED',
+            score=10,
+            total_marks=100,
+        )
+
+        response = self.client.patch(
+            f'/api/courses/teacher/enrollments/{self.enrollment.id}/grades/',
+            {'category': 'mid', 'marks_obtained': 12},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        grades = self.client.get(
+            f'/api/courses/teacher/course/{self.course.id}/grades/'
+        )
+        self.assertEqual(
+            grades.data['students'][0]['assessment_grades']['mid'],
+            {'obtained': 12.0, 'possible': 100.0},
+        )
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.percentage_score, 12)
+        self.assertEqual(self.enrollment.grade_letter, 'F')
+
+    def test_assigned_teacher_can_fill_a_null_category_result(self):
+        response = self.client.patch(
+            f'/api/courses/teacher/enrollments/{self.enrollment.id}/grades/',
+            {
+                'category': 'quiz',
+                'marks_obtained': 18,
+                'possible_marks': 20,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        grades = self.client.get(
+            f'/api/courses/teacher/course/{self.course.id}/grades/'
+        )
+        self.assertEqual(
+            grades.data['students'][0]['assessment_grades']['quiz'],
+            {'obtained': 18.0, 'possible': 20.0},
+        )
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.total_marks_obtained, 18)
+        self.assertEqual(self.enrollment.total_marks_possible, 20)
+        self.assertEqual(self.enrollment.percentage_score, 90)
+        self.assertEqual(self.enrollment.status, 'COMPLETED')
+
+    def test_assigned_teacher_can_clear_numeric_result_to_null(self):
+        exam = Exam.objects.create(
+            course=self.course,
+            title='Mid exam',
+            exam_type='MID',
+            created_by=self.teacher,
+            start_time=timezone.now() - timezone.timedelta(hours=2),
+            end_time=timezone.now() - timezone.timedelta(hours=1),
+            total_marks=100,
+        )
+        ExamAttempt.objects.create(
+            student=self.student,
+            exam=exam,
+            status='GRADED',
+            score=10,
+            total_marks=100,
+        )
+        self.enrollment.update_course_grade()
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.status, 'COMPLETED')
+
+        response = self.client.patch(
+            f'/api/courses/teacher/enrollments/{self.enrollment.id}/grades/',
+            {'category': 'mid', 'marks_obtained': None},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        grades = self.client.get(
+            f'/api/courses/teacher/course/{self.course.id}/grades/'
+        )
+        student_grade = grades.data['students'][0]
+        self.assertEqual(
+            student_grade['assessment_grades']['mid'],
+            {'obtained': 0.0, 'possible': 0.0},
+        )
+        self.assertEqual(student_grade['grade_letter'], 'NON')
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.status, 'ACTIVE')
+        self.assertIsNone(self.enrollment.percentage_score)
+        self.assertIsNone(self.enrollment.total_marks_obtained)
+        self.assertIsNone(self.enrollment.total_marks_possible)
+        self.assertEqual(self.enrollment.grade_letter, 'NON')
+
+
+class GradePointCalculationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='grade-student@example.com',
+            password='test-password',
+            full_name='Grade Student',
+            role='STUDENT',
+        )
+        self.student = StudentProfile.objects.create(user=self.user)
+        self.department = Department.objects.create(name='Grade Department', code='GR')
+
+    def test_semester_gpa_and_cgpa_use_credit_weighted_quality_points(self):
+        for code, semester, credits, grade_points in (
+            ('GR101', '1', 5, '4.00'),
+            ('GR102', '1', 4, '3.50'),
+            ('GR103', '1', 3, '3.00'),
+            ('GR201', '2', 5, '4.00'),
+            ('GR202', '2', 4, '3.50'),
+            ('GR203', '2', 3, '3.00'),
+            ('GR204', '2', 3, '3.00'),
+        ):
+            course = Course.objects.create(
+                course_code=code,
+                title=code,
+                department=self.department,
+                year=1,
+                semester=semester,
+                class_credit_hours=credits,
+            )
+            Enrollment.objects.create(
+                student=self.student,
+                course=course,
+                status='COMPLETED',
+                percentage_score=80,
+                grade_points=grade_points,
+            )
+
+        self.student.current_semester = 1
+        self.student.save(update_fields=['current_semester'])
+
+        self.assertEqual(self.student.calculate_semester_gpa(), Decimal('3.58'))
+        self.assertEqual(self.student.update_cgpa(), Decimal('3.52'))
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.total_credits, 27)
+
+    def test_zero_grade_point_course_is_included_in_cgpa(self):
+        for code, credits, percentage, grade_points in (
+            ('GR301', 5, 80, '3.75'),
+            ('GR302', 3, 0, '0.00'),
+        ):
+            course = Course.objects.create(
+                course_code=code,
+                title=code,
+                department=self.department,
+                class_credit_hours=credits,
+            )
+            Enrollment.objects.create(
+                student=self.student,
+                course=course,
+                status='COMPLETED',
+                percentage_score=percentage,
+                grade_points=grade_points,
+            )
+
+        self.assertEqual(self.student.update_cgpa(), Decimal('2.34'))
+        self.assertEqual(self.student.total_credits, 8)
+
+
+class CourseAIChatTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.department = Department.objects.create(
+            name='AI Chat Department',
+            code='AIC',
+        )
+        self.teacher = User.objects.create_user(
+            email='ai-chat-teacher@example.com',
+            password='test-password',
+            full_name='AI Chat Teacher',
+            role='TEACHER',
+        )
+        self.student_user = User.objects.create_user(
+            email='ai-chat-student@example.com',
+            password='test-password',
+            full_name='AI Chat Student',
+            role='STUDENT',
+        )
+        self.student = StudentProfile.objects.create(
+            user=self.student_user,
+            department=self.department.name,
+        )
+        self.course = Course.objects.create(
+            course_code='AIC101',
+            title='AI Chat Course',
+            department=self.department,
+            instructor=self.teacher,
+        )
+        self.client.force_authenticate(user=self.teacher)
 
     @override_settings(GEMINI_API_KEY='test-gemini-key')
     @patch('courses.views.requests.post')

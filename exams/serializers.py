@@ -2,6 +2,7 @@
 from rest_framework import serializers
 from django.conf import settings
 from .models import Exam, Question, ExamAttempt, Answer
+from courses.models import Enrollment
 
 
 class QuestionSerializer(serializers.ModelSerializer):
@@ -19,6 +20,8 @@ class ExamSerializer(serializers.ModelSerializer):
     is_taken = serializers.SerializerMethodField()
     seb_available = serializers.SerializerMethodField()
     seb_file_url = serializers.SerializerMethodField()  # ✅ NEW
+    can_take_exam = serializers.SerializerMethodField()
+    exam_access_reason = serializers.SerializerMethodField()
 
     class Meta:
         model = Exam
@@ -74,6 +77,28 @@ class ExamSerializer(serializers.ModelSerializer):
         if request is not None:
             return request.build_absolute_uri(url)
         return url
+
+    def get_can_take_exam(self, obj):
+        request = self.context.get('request')
+        if not request or getattr(request.user, 'role', None) != 'STUDENT':
+            return True
+        access_by_course = self.context.get('course_grade_access')
+        if access_by_course is not None:
+            return access_by_course.get(obj.course_id, False)
+        try:
+            enrollment = Enrollment.objects.get(
+                student=request.user.student_profile,
+                course=obj.course,
+                status__in=('ACTIVE', 'COMPLETED'),
+            )
+        except (Enrollment.DoesNotExist, AttributeError):
+            return False
+        return enrollment.percentage_score is not None and enrollment.percentage_score >= 0
+
+    def get_exam_access_reason(self, obj):
+        if self.get_can_take_exam(obj):
+            return ''
+        return 'A recorded numeric course grade of 0 or higher is required to take exams.'
 
 
 class ExamAttemptSerializer(serializers.ModelSerializer):

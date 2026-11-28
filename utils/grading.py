@@ -3,6 +3,7 @@
 
 from decimal import Decimal
 
+
 def calculate_grade(percentage):
     """
     Calculate letter grade based on percentage
@@ -23,36 +24,34 @@ def calculate_grade(percentage):
             'gpa': 0.0,
             'status': 'NON'
         }
-    
-    # Convert to float if Decimal
-    if isinstance(percentage, Decimal):
-        percentage = float(percentage)
-    
-    # Grade mapping
-    if percentage >= 90:
-        return {'letter': 'A+', 'gpa': 4.0, 'status': 'PASS'}
-    elif percentage >= 85:
-        return {'letter': 'A', 'gpa': 4.0, 'status': 'PASS'}
-    elif percentage >= 80:
-        return {'letter': 'A-', 'gpa': 3.7, 'status': 'PASS'}
-    elif percentage >= 75:
-        return {'letter': 'B+', 'gpa': 3.3, 'status': 'PASS'}
-    elif percentage >= 70:
-        return {'letter': 'B', 'gpa': 3.0, 'status': 'PASS'}
-    elif percentage >= 65:
-        return {'letter': 'B-', 'gpa': 2.7, 'status': 'PASS'}
-    elif percentage >= 60:
-        return {'letter': 'C+', 'gpa': 2.3, 'status': 'PASS'}
-    elif percentage >= 55:
-        return {'letter': 'C', 'gpa': 2.0, 'status': 'PASS'}
-    elif percentage >= 50:
-        return {'letter': 'C-', 'gpa': 1.7, 'status': 'PASS'}
-    elif percentage >= 45:
-        return {'letter': 'D+', 'gpa': 1.3, 'status': 'PASS'}
-    elif percentage >= 40:
-        return {'letter': 'D', 'gpa': 1.0, 'status': 'PASS'}
-    else:
-        return {'letter': 'F', 'gpa': 0.0, 'status': 'FAIL'}
+
+    score = Decimal(str(percentage))
+    grade_bands = (
+        (Decimal('90'), 'A+', Decimal('4.00'), 'PASS'),
+        (Decimal('85'), 'A', Decimal('4.00'), 'PASS'),
+        (Decimal('80'), 'A-', Decimal('3.75'), 'PASS'),
+        (Decimal('75'), 'B+', Decimal('3.50'), 'PASS'),
+        (Decimal('70'), 'B', Decimal('3.00'), 'PASS'),
+        (Decimal('65'), 'B-', Decimal('2.75'), 'PASS'),
+        (Decimal('60'), 'C+', Decimal('2.50'), 'PASS'),
+        (Decimal('50'), 'C', Decimal('2.00'), 'PASS'),
+        (Decimal('45'), 'C-', Decimal('1.75'), 'PASS'),
+        (Decimal('40'), 'D', Decimal('1.00'), 'PASS'),
+        (Decimal('35'), 'Fx', Decimal('0.00'), 'RETAKE'),
+    )
+    for threshold, letter, grade_point, result_status in grade_bands:
+        if score >= threshold:
+            return {
+                'letter': letter,
+                'gpa': float(grade_point),
+                'status': result_status,
+            }
+
+    return {
+        'letter': 'F',
+        'gpa': 0.0,
+        'status': 'FAIL',
+    }
 
 
 def calculate_grade_from_mark(marks_obtained, total_marks):
@@ -66,31 +65,37 @@ def calculate_grade_from_mark(marks_obtained, total_marks):
     Returns:
         dict: Grade information
     """
-    if total_marks == 0:
-        return {'letter': 'NON', 'gpa': 0.0, 'status': 'NON', 'percentage': 0}
+    total = Decimal(str(total_marks))
+    if total == 0:
+        return {
+            'letter': 'NON',
+            'gpa': 0.0,
+            'status': 'NON',
+            'percentage': 0,
+        }
     
-    percentage = (marks_obtained / total_marks) * 100
+    percentage = (Decimal(str(marks_obtained)) / total) * Decimal('100')
     grade_info = calculate_grade(percentage)
-    grade_info['percentage'] = round(percentage, 2)
-    grade_info['marks_obtained'] = marks_obtained
-    grade_info['total_marks'] = total_marks
+    grade_info['percentage'] = round(float(percentage), 2)
+    grade_info['marks_obtained'] = float(marks_obtained)
+    grade_info['total_marks'] = float(total_marks)
     
     return grade_info
 
 
 # Grade point values for reference
 GRADE_POINTS = {
-    'A+': 4.0,
-    'A': 4.0,
-    'A-': 3.7,
-    'B+': 3.3,
-    'B': 3.0,
-    'B-': 2.7,
-    'C+': 2.3,
-    'C': 2.0,
-    'C-': 1.7,
-    'D+': 1.3,
-    'D': 1.0,
-    'F': 0.0,
-    'NON': 0.0,
+    'A+': Decimal('4.00'),
+    'A': Decimal('4.00'),
+    'A-': Decimal('3.75'),
+    'B+': Decimal('3.50'),
+    'B': Decimal('3.00'),
+    'B-': Decimal('2.75'),
+    'C+': Decimal('2.50'),
+    'C': Decimal('2.00'),
+    'C-': Decimal('1.75'),
+    'D': Decimal('1.00'),
+    'Fx': Decimal('0.00'),
+    'F': Decimal('0.00'),
+    'NON': Decimal('0.00'),
 }

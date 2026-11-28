@@ -4,9 +4,11 @@
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.conf import settings
+from decimal import Decimal, InvalidOperation
 from .models import (
     COURSE_ACCESS_ENROLLMENT_STATUSES,
     Course,
@@ -21,7 +23,8 @@ from .serializers import (
     CourseSerializer, CourseMaterialSerializer, EnrollmentSerializer,
     AssignmentSerializer, AssignmentSubmissionSerializer
 )
-from accounts.models import StudentProfile, Department
+from accounts.models import StudentProfile, Department, RegistrationConfig
+from accounts.models import StudentSemesterRegistration
 from notifications.utils import send_notification
 import os
 from rest_framework.views import APIView
@@ -285,12 +288,16 @@ class CourseMaterialView(generics.ListCreateAPIView):
                     course_id=course_id,
                     status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
                 ).exists():
-                    return CourseMaterial.objects.filter(course_id=course_id)
+                    return CourseMaterial.objects.filter(course_id=course_id, is_visible=True)
                 return CourseMaterial.objects.none()
             except StudentProfile.DoesNotExist:
                 return CourseMaterial.objects.none()
         
-        return CourseMaterial.objects.filter(course_id=course_id)
+        if user.role == 'ADMIN':
+            return CourseMaterial.objects.filter(course_id=course_id)
+        if user.role == 'TEACHER':
+            return CourseMaterial.objects.filter(course_id=course_id, course__instructor=user)
+        return CourseMaterial.objects.none()
     
     def create(self, request, *args, **kwargs):
         course_id = self.kwargs.get('course_id')
@@ -369,6 +376,43 @@ class CourseMaterialDetailView(generics.RetrieveDestroyAPIView):
     queryset = CourseMaterial.objects.all()
     serializer_class = CourseMaterialSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        if user.role == 'ADMIN':
+            return CourseMaterial.objects.all()
+        if user.role == 'TEACHER':
+            return CourseMaterial.objects.filter(course__instructor=user)
+        if user.role == 'STUDENT':
+            try:
+                student = StudentProfile.objects.get(user=user)
+            except StudentProfile.DoesNotExist:
+                return CourseMaterial.objects.none()
+            return CourseMaterial.objects.filter(
+                course__enrollments__student=student,
+                course__enrollments__status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
+                is_visible=True,
+            ).distinct()
+        return CourseMaterial.objects.none()
+
+    def patch(self, request, *args, **kwargs):
+        material = self.get_object()
+        if request.user.role not in ('ADMIN', 'TEACHER') or (
+            request.user.role == 'TEACHER' and material.course.instructor_id != request.user.id
+        ):
+            return Response(
+                {'error': 'Only the course teacher can change material visibility'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        is_visible = request.data.get('is_visible')
+        if not isinstance(is_visible, bool):
+            return Response(
+                {'error': 'is_visible must be a boolean'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        material.is_visible = is_visible
+        material.save(update_fields=['is_visible'])
+        return Response(CourseMaterialSerializer(material, context={'request': request}).data)
     
     def destroy(self, request, *args, **kwargs):
         material = self.get_object()
@@ -427,15 +471,42 @@ class EnrollmentView(generics.ListCreateAPIView):
             course = Course.objects.get(id=course_id)
         except (Course.DoesNotExist, TypeError, ValueError):
             return Response({'error': 'Course not found'}, status=status.HTTP_404_NOT_FOUND)
-        
-        existing_enrollment = Enrollment.objects.filter(student=student, course=course).first()
-        if existing_enrollment and existing_enrollment.status in COURSE_ACCESS_ENROLLMENT_STATUSES:
+
+        existing_enrollment = Enrollment.objects.filter(
+            student=student,
+            course=course,
+        ).first()
+        if existing_enrollment and existing_enrollment.status == 'COMPLETED':
             serializer = self.get_serializer(existing_enrollment)
             return Response(serializer.data, status=status.HTTP_200_OK)
-
+        
         if not student.is_enrolled:
             return Response({'error': 'Your account is not activated. Please contact registrar.'}, 
                           status=status.HTTP_400_BAD_REQUEST)
+
+        config = RegistrationConfig.objects.filter(is_active=True).order_by('-created_at').first()
+        if config and not StudentSemesterRegistration.objects.filter(
+            student=student,
+            academic_year=config.academic_year,
+            semester=config.semester,
+        ).exists():
+            return Response(
+                {'error': 'Complete semester registration before enrolling in courses.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if (
+            Decimal(str(student.cgpa)) < Decimal('1.75')
+            and course.year > student.get_current_year()
+        ):
+            return Response(
+                {'error': 'CGPA below 1.75: you must retake your current year before advancing.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if existing_enrollment and existing_enrollment.status in COURSE_ACCESS_ENROLLMENT_STATUSES:
+            serializer = self.get_serializer(existing_enrollment)
+            return Response(serializer.data, status=status.HTTP_200_OK)
 
         if course.department and course.department.name.strip().casefold() != student.department.strip().casefold():
             return Response({'error': 'You can only enroll in courses within your department'}, 
@@ -899,7 +970,7 @@ class StudentCourseMaterialsView(generics.ListAPIView):
                 course_id=course_id,
                 status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
             ).exists():
-                return CourseMaterial.objects.filter(course_id=course_id)
+                return CourseMaterial.objects.filter(course_id=course_id, is_visible=True)
             return CourseMaterial.objects.none()
         except StudentProfile.DoesNotExist:
             return CourseMaterial.objects.none()
@@ -1168,6 +1239,8 @@ class StudentAllCourseGradesView(APIView):
                 'grade_points': float(enrollment.grade_points) if enrollment.grade_points else 0,
                 'status': enrollment.status,
             })
+
+        student.update_cgpa()
         
         return Response({
             'student_name': student.user.full_name,
@@ -1176,6 +1249,7 @@ class StudentAllCourseGradesView(APIView):
             'year': student.year,
             'semester': student.current_semester,
             'cgpa': float(student.cgpa) if student.cgpa else 0,
+            'semester_gpa': float(student.calculate_semester_gpa()),
             'total_credits': student.total_credits,
             'courses': results
         })       
@@ -1280,6 +1354,118 @@ class TeacherCourseGradesView(APIView):
             'grade_distribution': grade_distribution,
             'students': results
         })       
+
+
+class TeacherEditCourseResultView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, enrollment_id):
+        if getattr(request.user, 'role', None) != 'TEACHER':
+            return Response(
+                {'error': 'Only the assigned teacher can edit course results'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            enrollment = Enrollment.objects.select_related(
+                'course', 'student'
+            ).get(pk=enrollment_id, course__instructor=request.user)
+        except Enrollment.DoesNotExist:
+            return Response(
+                {'error': 'Enrollment not found for one of your courses'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        category = request.data.get('category')
+        if category not in ('quiz', 'mid', 'final', 'assignment'):
+            return Response(
+                {'error': 'Choose quiz, mid, final, or assignment'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if 'marks_obtained' not in request.data:
+            return Response(
+                {'error': 'marks_obtained is required; use null to clear the result'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        raw_obtained = request.data.get('marks_obtained')
+        if raw_obtained is None:
+            result_override = {'cleared': True}
+        else:
+            try:
+                obtained = Decimal(str(raw_obtained))
+            except (InvalidOperation, TypeError, ValueError):
+                return Response(
+                    {'error': 'marks_obtained must be a valid number or null'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not obtained.is_finite() or obtained < 0:
+                return Response(
+                    {'error': 'marks_obtained must be a non-negative number'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            pair = (enrollment.course_id, enrollment.student_id)
+            current_breakdown = build_assessment_grade_breakdowns([pair])[pair][category]
+            possible = current_breakdown['possible']
+            if possible <= 0:
+                try:
+                    possible = Decimal(str(request.data.get('possible_marks')))
+                except (InvalidOperation, TypeError, ValueError):
+                    return Response(
+                        {'error': 'possible_marks is required when the category has no recorded marks'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if not possible.is_finite() or possible <= 0:
+                    return Response(
+                        {'error': 'possible_marks must be a positive number'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            if obtained > possible:
+                return Response(
+                    {'error': f'marks_obtained cannot exceed {possible}'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            result_override = {
+                'obtained': str(obtained),
+                'possible': str(possible),
+            }
+
+        with transaction.atomic():
+            enrollment.assessment_grade_overrides = {
+                **enrollment.assessment_grade_overrides,
+                category: result_override,
+            }
+            enrollment.result_submitted_to_department = False
+            enrollment.result_submitted_at = None
+            enrollment.result_submitted_by = None
+            enrollment.result_sent_to_registrar = False
+            enrollment.result_sent_at = None
+            enrollment.result_sent_by = None
+            enrollment.save(update_fields=[
+                'assessment_grade_overrides',
+                'result_submitted_to_department',
+                'result_submitted_at',
+                'result_submitted_by',
+                'result_sent_to_registrar',
+                'result_sent_at',
+                'result_sent_by',
+            ])
+            enrollment.update_course_grade()
+            from certificates.models import Certificate
+            Certificate.objects.filter(
+                enrollment=enrollment,
+                is_published=True,
+            ).update(is_published=False)
+
+        return Response({
+            'message': (
+                'Result cleared. The course must be graded again before submission.'
+                if raw_obtained is None
+                else 'Result updated. The result must be resubmitted for approval.'
+            ),
+            'enrollment_id': enrollment.id,
+        })
 
 
 class CourseAIChatView(APIView):

@@ -23,6 +23,11 @@ class Certificate(models.Model):
     certification_id = models.CharField(max_length=64, unique=True, db_index=True)
     pdf_file = models.FileField(upload_to='certificates/')
     is_published = models.BooleanField(default=False)
+    academic_year_snapshot = models.CharField(max_length=10, blank=True)
+    year_snapshot = models.PositiveSmallIntegerField(null=True, blank=True)
+    semester_snapshot = models.CharField(max_length=10, blank=True)
+    semester_gpa_snapshot = models.DecimalField(max_digits=3, decimal_places=2, null=True, blank=True)
+    cgpa_snapshot = models.DecimalField(max_digits=3, decimal_places=2, null=True, blank=True)
     issued_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

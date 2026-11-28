@@ -19,7 +19,7 @@ def build_assessment_grade_breakdowns(course_student_pairs):
     course_ids = {course_id for course_id, _ in pairs}
     student_ids = {student_id for _, student_id in pairs}
 
-    from courses.models import AssignmentSubmission
+    from courses.models import AssignmentSubmission, Enrollment
     from exams.models import ExamAttempt
 
     exam_categories = {
@@ -57,5 +57,26 @@ def build_assessment_grade_breakdowns(course_student_pairs):
             breakdowns[key]['assignment']['possible'] += Decimal(
                 str(submission.assignment.total_marks or 0)
             )
+
+    enrollments = Enrollment.objects.filter(
+        course_id__in=course_ids,
+        student_id__in=student_ids,
+    ).only('course_id', 'student_id', 'assessment_grade_overrides')
+    for enrollment in enrollments:
+        key = (enrollment.course_id, enrollment.student_id)
+        if key not in breakdowns:
+            continue
+        for category, override in enrollment.assessment_grade_overrides.items():
+            if category in breakdowns[key]:
+                if override.get('cleared') is True:
+                    breakdowns[key][category] = {
+                        'obtained': Decimal('0'),
+                        'possible': Decimal('0'),
+                    }
+                else:
+                    breakdowns[key][category] = {
+                        'obtained': Decimal(str(override['obtained'])),
+                        'possible': Decimal(str(override['possible'])),
+                    }
 
     return breakdowns
