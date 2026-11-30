@@ -413,7 +413,7 @@ class CourseMaterialDetailView(generics.RetrieveDestroyAPIView):
         material.is_visible = is_visible
         material.save(update_fields=['is_visible'])
         return Response(CourseMaterialSerializer(material, context={'request': request}).data)
-    
+
     def destroy(self, request, *args, **kwargs):
         material = self.get_object()
         if request.user.role != 'ADMIN' and material.uploaded_by != request.user:
@@ -421,13 +421,15 @@ class CourseMaterialDetailView(generics.RetrieveDestroyAPIView):
                 {'error': 'You do not have permission to delete this material'},
                 status=status.HTTP_403_FORBIDDEN
             )
-        
+
+        # Delete the file from storage (Cloudinary). A failure here must not
+        # stop the database record from being deleted.
         if material.file:
             try:
-                os.remove(material.file.path)
-            except:
-                pass
-        
+                material.file.delete(save=False)
+            except Exception as e:
+                logger.warning(f"Could not delete material file from storage: {e}")
+
         material.delete()
         return Response({'message': 'Material deleted successfully'}, status=status.HTTP_200_OK)
 

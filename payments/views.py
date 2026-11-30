@@ -1528,16 +1528,25 @@ class CheckPaymentRollbackView(APIView):
 class PaymentReceiptDownloadView(APIView):
     """Download payment receipt as a file"""
     permission_classes = [permissions.IsAuthenticated]
-    
+
+    CONTENT_TYPES = {
+        '.pdf': 'application/pdf',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif',
+        '.webp': 'image/webp',
+    }
+
     def get(self, request, payment_id):
         try:
             payment = PaymentProof.objects.get(id=payment_id)
         except PaymentProof.DoesNotExist:
             return Response(
-                {'error': 'Payment not found'}, 
+                {'error': 'Payment not found'},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
+
         # Check permission
         user = request.user
         if user.role == 'STUDENT':
@@ -1545,41 +1554,74 @@ class PaymentReceiptDownloadView(APIView):
                 student = StudentProfile.objects.get(user=user)
                 if payment.student != student:
                     return Response(
-                        {'error': 'Permission denied'}, 
+                        {'error': 'Permission denied'},
                         status=status.HTTP_403_FORBIDDEN
                     )
             except StudentProfile.DoesNotExist:
                 return Response(
-                    {'error': 'Permission denied'}, 
+                    {'error': 'Permission denied'},
                     status=status.HTTP_403_FORBIDDEN
                 )
         elif user.role not in ['ADMIN', 'FINANCE', 'REGISTRAR', 'DEPT_HEAD']:
             return Response(
-                {'error': 'Permission denied'}, 
+                {'error': 'Permission denied'},
                 status=status.HTTP_403_FORBIDDEN
             )
-        
+
         if not payment.receipt_image:
             return Response(
-                {'error': 'No receipt found'}, 
+                {'error': 'No receipt found'},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
-        # ✅ FIX: Return the file for download
-        from django.http import FileResponse
+
+        # ✅ Works with Cloudinary (cloud storage) AND with local disk
         import os
-        
-        file_path = payment.receipt_image.path
-        if os.path.exists(file_path):
-            response = FileResponse(
-                open(file_path, 'rb'),
-                content_type='application/octet-stream',
-                as_attachment=True,
-                filename=f"receipt_{payment.transaction_id}.{os.path.splitext(payment.receipt_image.name)[1]}"
-            )
-            return response
-        else:
+        import logging
+        import requests
+        from django.http import HttpResponse
+
+        log = logging.getLogger(__name__)
+
+        ext = os.path.splitext(payment.receipt_image.name)[1].lower()   # includes the dot, e.g. ".jpg"
+        content_type = self.CONTENT_TYPES.get(ext, 'application/octet-stream')
+        filename = f"receipt_{payment.transaction_id}{ext}"
+        disposition = 'inline' if request.query_params.get('inline') == '1' else 'attachment'
+
+        try:
+            url = payment.receipt_image.url
+            if url.startswith('http'):
+                # Cloud storage: fetch the file from Cloudinary
+                r = requests.get(url, timeout=30)
+                if r.status_code == 404:
+                    return Response(
+                        {'error': 'Receipt file not found in storage. The student must upload it again.'},
+                        status=status.HTTP_404_NOT_FOUND
+                    )
+                if r.status_code != 200:
+                    log.error(f"Receipt fetch failed {r.status_code}: {url}")
+                    return Response(
+                        {'error': 'Could not fetch the receipt from storage.'},
+                        status=status.HTTP_502_BAD_GATEWAY
+                    )
+                data = r.content
+            else:
+                # Local disk (development)
+                with payment.receipt_image.open('rb') as fh:
+                    data = fh.read()
+        except FileNotFoundError:
             return Response(
-                {'error': 'Receipt file not found on server'}, 
+                {'error': 'Receipt file not found on server'},
                 status=status.HTTP_404_NOT_FOUND
             )
+        except Exception as e:
+            log.exception(f"Receipt download error: {e}")
+            return Response(
+                {'error': 'Could not open the receipt file.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        response = HttpResponse(data, content_type=content_type)
+        response['Content-Disposition'] = f'{disposition}; filename="{filename}"'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'private, no-store'
+        return response
