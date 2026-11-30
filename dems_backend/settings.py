@@ -21,7 +21,6 @@ DEBUG = config('DEBUG', default=True, cast=bool)
 ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '0.0.0.0', '.onrender.com', '*']
 
 INSTALLED_APPS = [
-    'cloudinary_storage', 
     'cloudinary',
     'daphne', 
     'django.contrib.admin',
@@ -187,13 +186,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # ================================================================
 # EMAIL SETTINGS
 # ================================================================
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
-EMAIL_USE_SSL = False
-EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='sntualex@gmail.com')
-EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='') # ✅ Must be in Render Env Vars
+EMAIL_BACKEND = 'accounts.email_backend_gas.GoogleScriptEmailBackend'
+GAS_MAIL_URL = config('GAS_MAIL_URL', default='')
+GAS_MAIL_SECRET = config('GAS_MAIL_SECRET', default='')
 DEFAULT_FROM_EMAIL = 'DEMS <sntualex@gmail.com>'
 EMAIL_TIMEOUT = 30
 
@@ -392,9 +387,8 @@ CLOUDINARY_STORAGE = {
     'API_KEY': config('CLOUDINARY_API_KEY', default=''),
     'API_SECRET': config('CLOUDINARY_API_SECRET', default=''),
 }
+STORAGES = {
+    "default": {"BACKEND": "cloudinary_storage.storage.MediaCloudinaryStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
 
-# ✅ This is the setting django-cloudinary-storage actually looks for!
-DEFAULT_FILE_STORAGE = 'cloudinary_storage.storage.MediaCloudinaryStorage'
-
-# Keep static files working for Whitenoise
-STATICFILES_STORAGE = 'django.contrib.staticfiles.storage.StaticFilesStorage'

@@ -79,6 +79,7 @@ def validate_reset_token(token):
     
     # Check expiration
     try:
+
         expires_at = datetime.fromisoformat(token_data['expires_at'])
         if timezone.now() > expires_at:
             del reset_tokens[token]
@@ -112,8 +113,8 @@ class ForgotPasswordView(APIView):
         try:
             user = User.objects.get(email=email)
             reset_token = generate_reset_token(user)
-            reset_link = f"http://localhost:3000/reset-password/{reset_token}"
-            
+
+            reset_link = f"{settings.FRONTEND_URL}/reset-password/{reset_token}"
             try:
                 send_mail(
                     subject='🔑 Password Reset Request - DEMS',
@@ -427,7 +428,7 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
                         'error': 'Multiple Faces Detected',
                         'message': 'Please ensure only YOUR face is in the photo. Do not upload group photos.'
                     }, status=status.HTTP_400_BAD_REQUEST)
-
+                uploaded_file.seek(0)
                 # 4. Save the image to User model
                 user.profile_picture = uploaded_file
                 user.save()
@@ -1175,126 +1176,70 @@ class RegistrarStudentDocumentsView(APIView):
             )
 
 
-
+import requests
+from django.http import HttpResponse, HttpResponseRedirect
+from rest_framework.views import APIView
 
 class RegistrarDownloadDocumentView(APIView):
-    """
-    Stream a specific student document (Registrar / Admin / Dept Head).
-
-    Default  →  Content-Disposition: attachment  (forces download)
-    ?stream=1 →  Content-Disposition: inline      (view in browser)
-    """
+    """Registrar / Admin / Dept Head: view or download a student document."""
     permission_classes = [permissions.IsAuthenticated]
 
-    def get(self, request, document_type, student_id):
-        # ---------- Permission ----------
-        if request.user.role not in ['REGISTRAR', 'ADMIN', 'DEPT_HEAD']:
-            return Response(
-                {'error': 'Permission denied.'},
-                status=status.HTTP_403_FORBIDDEN
-            )
+    VALID = ['grade_8_certificate', 'grade_12_certificate', 'transcript', 'other_documents']
+    TYPES = {'.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg',
+             '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp'}
 
-        # ---------- Load student ----------
+    def get(self, request, document_type, student_id):
+        if request.user.role not in ['REGISTRAR', 'ADMIN', 'DEPT_HEAD']:
+            return Response({'error': 'Permission denied.'}, status=403)
+        if document_type not in self.VALID:
+            return Response({'error': 'Invalid document type'}, status=400)
         try:
             student = StudentProfile.objects.get(id=student_id)
         except StudentProfile.DoesNotExist:
-            return Response(
-                {'error': 'Student not found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return Response({'error': 'Student not found'}, status=404)
 
-        # ---------- Dept head scope ----------
         if request.user.role == 'DEPT_HEAD':
             try:
-                department = request.user.headed_department
-                if student.department != department.name:
-                    return Response(
-                        {'error': 'You can only access students in your department'},
-                        status=status.HTTP_403_FORBIDDEN
-                    )
+                if student.department != request.user.headed_department.name:
+                    return Response({'error': 'Not your department'}, status=403)
             except Exception:
-                return Response(
-                    {'error': 'You are not assigned to any department'},
-                    status=status.HTTP_403_FORBIDDEN
-                )
+                return Response({'error': 'No department assigned'}, status=403)
 
-        # ---------- Validate document_type ----------
-        valid_types = [
-            'grade_8_certificate',
-            'grade_12_certificate',
-            'transcript',
-            'other_documents',
-        ]
-        if document_type not in valid_types:
-            return Response(
-                {'error': f'Invalid document type. Valid: {", ".join(valid_types)}'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # ---------- Get file ----------
         file_obj = getattr(student, document_type, None)
-        if not file_obj:
-            return Response(
-                {'error': f'Document "{document_type}" not found for this student'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+        if not file_obj or not file_obj.name:
+            return Response({'error': 'Document not found'}, status=404)
 
-        # ---------- Detect extension & content type ----------
-        original_name = os.path.basename(file_obj.name)
-        ext = os.path.splitext(original_name)[1].lower() or '.bin'
+        ext = os.path.splitext(file_obj.name)[1].lower()
+        content_type = self.TYPES.get(ext, 'application/octet-stream')
+        filename = f"{(student.user.full_name or 'student').replace(' ', '_')}_{document_type}{ext}"
+        inline = request.query_params.get('stream') == '1'
 
-        content_type_map = {
-            '.pdf':  'application/pdf',
-            '.png':  'image/png',
-            '.jpg':  'image/jpeg',
-            '.jpeg': 'image/jpeg',
-            '.gif':  'image/gif',
-            '.webp': 'image/webp',
-            '.svg':  'image/svg+xml',
-            '.txt':  'text/plain; charset=utf-8',
-            '.doc':  'application/msword',
-            '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        }
-        content_type = content_type_map.get(ext, 'application/octet-stream')
-
-        # ---------- Build clean filename ----------
-        safe_student = (student.user.full_name or 'student').replace(' ', '_')
-        safe_field = document_type.replace('_', ' ')
-        clean_filename = f"{safe_student}_{safe_field}{ext}"
-
-        # ---------- Open the file safely ----------
         try:
-            file_handle = file_obj.open('rb')
+            url = file_obj.url
+            if url.startswith('http'):                      # Cloudinary / cloud storage
+                r = requests.get(url, timeout=30)
+                if r.status_code != 200:
+                    logger.error(f"Cloud file fetch {r.status_code}: {url}")
+                    return Response({'error': 'File not found in storage. Student must re-upload.'}, status=404)
+                data = r.content
+            else:                                            # local disk
+                with file_obj.open('rb') as fh:
+                    data = fh.read()
         except FileNotFoundError:
-            return Response(
-                {'error': 'File exists in database but is missing on disk'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return Response({'error': 'File missing. Student must re-upload.'}, status=404)
         except Exception as e:
-            logger.exception(f"Failed to open file for student {student_id}: {e}")
-            return Response(
-                {'error': f'Could not open file: {str(e)}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            logger.exception(e)
+            return Response({'error': f'Could not open file: {e}'}, status=500)
 
-        # ---------- Stream it ----------
-        as_inline = request.query_params.get('stream') == '1'
+        resp = HttpResponse(data, content_type=content_type)
+        disp = 'inline' if inline else 'attachment'
+        resp['Content-Disposition'] = f'{disp}; filename="{filename}"'
+        resp['X-Content-Type-Options'] = 'nosniff'
+        resp['Cache-Control'] = 'private, no-store'
+        return resp
 
-        response = FileResponse(
-            file_handle,
-            as_attachment=not as_inline,
-            filename=clean_filename,
-            content_type=content_type,
-        )
 
-        response['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
-        response['Pragma'] = 'no-cache'
-        response['X-Content-Type-Options'] = 'nosniff'
 
-        if as_inline:
-            response['Content-Disposition'] = f'inline; filename="{clean_filename}"'
-
-        return response
 class RegistrationConfigView(APIView):
     """Get or update registration configuration"""
     permission_classes = [permissions.IsAuthenticated]
@@ -1711,8 +1656,8 @@ class ForgotPasswordView(APIView):
             
             # Generate reset token
             reset_token = generate_reset_token(user)
-            reset_link = f"http://localhost:3000/reset-password/{reset_token}"
-            
+
+            reset_link = f"{settings.FRONTEND_URL}/reset-password/{reset_token}"
             # Send email
             try:
                 send_mail(
@@ -2536,82 +2481,7 @@ from django.views import View
 from django.http import FileResponse, HttpResponse
 
 
-class RegistrarDownloadDocumentView(View):
-    """
-    Plain Django View — bypasses DRF rendering entirely.
-    Prevents the binary stream from being JSON/HTML-wrapped.
-    """
 
-    def get(self, request, document_type, student_id):
-        from rest_framework_simplejwt.authentication import JWTAuthentication
-
-        # Manually authenticate (since plain View doesn't use DRF auth)
-        auth = JWTAuthentication()
-        try:
-            user_auth = auth.authenticate(request)
-            if user_auth is None:
-                return HttpResponse('Unauthorized', status=401)
-            user, _ = user_auth
-        except Exception:
-            return HttpResponse('Unauthorized', status=401)
-
-        if user.role not in ['REGISTRAR', 'ADMIN', 'DEPT_HEAD']:
-            return HttpResponse('Permission denied', status=403)
-
-        try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
-            return HttpResponse('Student not found', status=404)
-
-        if user.role == 'DEPT_HEAD':
-            try:
-                dept = user.headed_department
-                if student.department != dept.name:
-                    return HttpResponse('Permission denied', status=403)
-            except Exception:
-                return HttpResponse('Permission denied', status=403)
-
-        valid_types = ['grade_8_certificate', 'grade_12_certificate', 'transcript', 'other_documents']
-        if document_type not in valid_types:
-            return HttpResponse('Invalid document type', status=400)
-
-        file_obj = getattr(student, document_type, None)
-        if not file_obj or not file_obj.name:
-            return HttpResponse('Document not found', status=404)
-
-        ext = os.path.splitext(file_obj.name)[1].lower()
-        content_type_map = {
-            '.pdf':  'application/pdf',
-            '.png':  'image/png',
-            '.jpg':  'image/jpeg',
-            '.jpeg': 'image/jpeg',
-            '.gif':  'image/gif',
-            '.webp': 'image/webp',
-        }
-        content_type = content_type_map.get(ext, 'application/octet-stream')
-
-        try:
-            fh = file_obj.open('rb')
-        except FileNotFoundError:
-            return HttpResponse('File missing on disk', status=404)
-
-        safe_student = (student.user.full_name or 'student').replace(' ', '_')
-        safe_field = document_type.replace('_', ' ')
-        clean_filename = f"{safe_student}_{safe_field}{ext}"
-
-        as_inline = request.GET.get('stream') == '1'
-
-        # ✅ FileResponse guarantees no DRF/HTML wrapping
-        response = FileResponse(
-            fh,
-            as_attachment=not as_inline,
-            filename=clean_filename,
-            content_type=content_type,
-        )
-        if as_inline:
-            response['Content-Disposition'] = f'inline; filename="{clean_filename}"'
-        response['X-Content-Type-Options'] = 'nosniff'
-        return response
 
 # ============= REGISTRAR CONFIGURATION VIEWS =============
 
@@ -4311,6 +4181,11 @@ class DeptHeadGetSentResultsView(APIView):
 # accounts/views.py - FIXED SendResetOTPView
 
 # accounts/views.py - FIXED SendResetOTPView with fallback
+# ============================================================
+# REPLACE the whole existing `class SendResetOTPView` in accounts/views.py
+# (from "class SendResetOTPView(APIView):" down to the line just before
+#  "class VerifyOTPView(APIView):")
+# ============================================================
 
 class SendResetOTPView(APIView):
     """Send OTP to user's email for password reset"""
@@ -4339,13 +4214,15 @@ class SendResetOTPView(APIView):
                 'success': False
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        import random
-        otp = str(random.randint(100000, 999999))
+        # Cryptographically secure 6-digit OTP
+        import secrets
+        otp = str(secrets.randbelow(900000) + 100000)
         verification_token = get_random_string(64)
         
         PasswordResetOTP.objects.filter(user=user, is_used=False).delete()
         
-        expires_at = timezone.now() + timedelta(minutes=5)
+        # 10 minutes - matches the email text and the countdown on the OTP page
+        expires_at = timezone.now() + timedelta(minutes=10)
         reset_otp = PasswordResetOTP.objects.create(
             user=user,
             email=email,
@@ -4354,7 +4231,6 @@ class SendResetOTPView(APIView):
             expires_at=expires_at
         )
         
-        # Try to send email, but don't fail if it doesn't work
         email_sent = False
         try:
             send_mail(
@@ -4381,19 +4257,29 @@ Mekdela Amba University
             email_sent = True
         except Exception as e:
             logger.error(f"Failed to send OTP email: {e}")
-            # Don't return error, continue with the process
         
-        # Always return success with OTP info
+        # SECURITY: the OTP is NEVER returned in the API response.
+        if not email_sent:
+            reset_otp.delete()
+            return Response({
+                'error': 'We could not send the email right now. Please try again later.',
+                'success': False
+            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        
         return Response({
-            'message': 'OTP sent to your email address.' if email_sent else 'OTP generated. Please check console for OTP.',
+            'message': 'OTP sent to your email address.',
             'email': email,
-            'otp': otp,  # Return OTP for development
             'verification_token': verification_token,
             'success': True,
-            'email_sent': email_sent,
-            'development': True
+            'email_sent': True
         }, status=status.HTTP_200_OK)
-# accounts/views.py - FIXED VerifyOTPView
+
+
+# ============================================================
+# REPLACE the whole existing `class VerifyOTPView` in accounts/views.py
+# (from "class VerifyOTPView(APIView):" down to the line just before
+#  "class ResetPasswordWithTokenView(APIView):")
+# ============================================================
 
 class VerifyOTPView(APIView):
     """Verify OTP and return token for password reset"""
@@ -4430,16 +4316,15 @@ class VerifyOTPView(APIView):
                 'success': False
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        # Mark OTP as used
-        reset_otp.is_used = True
-        reset_otp.save()
-        
-        # Generate a new reset token
+        # Generate a new reset token and STORE it on the OTP record.
+        # (Re-uses the verification_token column, so no migration is needed.
+        #  The old verification token can no longer be replayed.)
         reset_token = get_random_string(64)
         
-        # Store the reset token in the OTP record or use a simple cache
-        # For simplicity, we'll store it in the user object using a temporary approach
-        # We'll just return the token and validate it with the OTP record
+        # Mark OTP as used
+        reset_otp.is_used = True
+        reset_otp.verification_token = reset_token
+        reset_otp.save()
         
         return Response({
             'message': 'OTP verified successfully.',
@@ -4448,7 +4333,12 @@ class VerifyOTPView(APIView):
             'success': True
         }, status=status.HTTP_200_OK)
 
-# accounts/views.py - FIXED ResetPasswordWithTokenView
+
+# ============================================================
+# REPLACE the whole existing `class ResetPasswordWithTokenView` in accounts/views.py
+# (from "class ResetPasswordWithTokenView(APIView):" down to the line just before
+#  "class ValidateResetTokenView(APIView):")
+# ============================================================
 
 class ResetPasswordWithTokenView(APIView):
     """Reset password using verified token"""
@@ -4493,19 +4383,17 @@ class ResetPasswordWithTokenView(APIView):
                 'success': False
             }, status=status.HTTP_404_NOT_FOUND)
         
-        # Verify the reset token - check if there's a valid OTP record for this user
-        # that was verified recently
-        try:
-            # Check if there's a verified OTP for this user in the last 5 minutes
-            time_threshold = timezone.now() - timedelta(minutes=5)
-            reset_otp = PasswordResetOTP.objects.get(
-                user=user,
-                is_used=True,
-                updated_at__gte=time_threshold
-            )
-            # Since we don't have updated_at, we'll use created_at as fallback
-            # The token is valid if the OTP was verified recently
-        except PasswordResetOTP.DoesNotExist:
+        # SECURITY: the reset_token must match the one issued by VerifyOTPView
+        # (stored in verification_token) and must have been issued in the last 5 minutes.
+        time_threshold = timezone.now() - timedelta(minutes=5)
+        reset_otp = PasswordResetOTP.objects.filter(
+            user=user,
+            is_used=True,
+            verification_token=reset_token,
+            updated_at__gte=time_threshold
+        ).first()
+        
+        if not reset_otp:
             return Response({
                 'error': 'Invalid reset token. Please request a new OTP.',
                 'success': False
@@ -4537,7 +4425,7 @@ Mekdela Amba University
                 recipient_list=[email],
                 fail_silently=True,
             )
-        except:
+        except Exception:
             pass
         
         return Response({

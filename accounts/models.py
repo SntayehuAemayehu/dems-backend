@@ -5,7 +5,7 @@ from django.db import models
 from django.utils import timezone
 from django.conf import settings 
 from decimal import Decimal
-
+from cloudinary_storage.storage import RawMediaCloudinaryStorage
 class UserManager(BaseUserManager):
     def create_user(self, email, password=None, **extra_fields):
         if not email:
@@ -96,10 +96,10 @@ class StudentProfile(AskMixin, models.Model):
     registration_type = models.CharField(max_length=10, choices=REGISTRATION_TYPE_CHOICES, default='FRESH')
     
     # Document fields
-    grade_8_certificate = models.FileField(upload_to='student_documents/grade8/', null=True, blank=True)
-    grade_12_certificate = models.FileField(upload_to='student_documents/grade12/', null=True, blank=True)
-    transcript = models.FileField(upload_to='student_documents/transcripts/', null=True, blank=True)
-    other_documents = models.FileField(upload_to='student_documents/other/', null=True, blank=True)
+    grade_8_certificate  = models.FileField(upload_to='student_documents/grade8/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
+    grade_12_certificate = models.FileField(upload_to='student_documents/grade12/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
+    transcript           = models.FileField(upload_to='student_documents/transcripts/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
+    other_documents      = models.FileField(upload_to='student_documents/other/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
     documents_submitted = models.BooleanField(default=False)
     DOCUMENTS_STATUS_CHOICES = [
         ('NOT_SUBMITTED', 'Not Submitted'),
