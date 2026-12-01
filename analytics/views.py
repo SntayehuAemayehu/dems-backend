@@ -3146,6 +3146,8 @@ class RealtimeDashboardView(APIView):
         if request.user.role not in ['ADMIN']:
             return Response({'error': 'Permission denied'}, status=403)
         
+        from .realtime_analytics import analytics_engine
+
         data = analytics_engine.get_dashboard_data()
         return Response(data)
 

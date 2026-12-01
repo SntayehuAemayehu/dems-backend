@@ -6,7 +6,13 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 
 from accounts.models import StudentProfile, User
 from analytics.models import SystemLog
-from analytics.views import AdminLogsView, AdminUserDetailView, AdminUsersView, ClearSystemLogsView
+from analytics.views import (
+    AdminLogsView,
+    AdminUserDetailView,
+    AdminUsersView,
+    ClearSystemLogsView,
+    RealtimeDashboardView,
+)
 from middleware.activity_log import ActivityLogMiddleware
 
 
@@ -19,6 +25,41 @@ class AdminUserManagementTests(TestCase):
             role='ADMIN',
         )
         self.factory = APIRequestFactory()
+
+    def test_students_by_department_groups_profile_department_text(self):
+        from analytics.realtime_analytics import RealtimeAnalyticsEngine
+
+        for suffix, department in [('one', 'Computer Science'), ('two', 'Computer Science'), ('three', 'Mathematics')]:
+            student_user = User.objects.create_user(
+                email=f'student-{suffix}@example.test',
+                password='test-password',
+                full_name=f'Student {suffix}',
+                role='STUDENT',
+            )
+            StudentProfile.objects.create(user=student_user, department=department)
+
+        analytics = RealtimeAnalyticsEngine()._get_user_analytics()
+
+        self.assertEqual(
+            analytics['students_by_department'],
+            [
+                {'department': 'Computer Science', 'count': 2},
+                {'department': 'Mathematics', 'count': 1},
+            ],
+        )
+
+    @patch('analytics.realtime_analytics.analytics_engine.get_dashboard_data')
+    def test_realtime_dashboard_returns_data_for_admin(self, get_dashboard_data):
+        dashboard_data = {'user_analytics': {'students_by_year': {'Year 1': 3}}}
+        get_dashboard_data.return_value = dashboard_data
+        request = self.factory.get('/api/analytics/realtime/dashboard/')
+        force_authenticate(request, user=self.admin)
+
+        response = RealtimeDashboardView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, dashboard_data)
+        get_dashboard_data.assert_called_once_with()
 
     @patch('analytics.views.send_notification')
     def test_create_student_saves_academic_details_and_audit_log(self, _send_notification):

@@ -1,5 +1,6 @@
 from unittest.mock import Mock, patch
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -8,6 +9,67 @@ from courses.models import Course, Enrollment
 from payments.models import PaymentProof, PaymentTransaction
 from payments.views import payment_submission_block_reason
 from payments.payment_methods.chapa import ChapaMethod
+
+
+class PaymentReceiptAccessTests(TestCase):
+    def setUp(self):
+        self.student_user = User.objects.create_user(
+            email='receipt-student@example.com',
+            password='test-password',
+            full_name='Receipt Student',
+            role='STUDENT',
+        )
+        self.student = StudentProfile.objects.create(user=self.student_user)
+        self.finance_user = User.objects.create_user(
+            email='receipt-finance@example.com',
+            password='test-password',
+            full_name='Receipt Finance',
+            role='FINANCE',
+        )
+        self.payment = PaymentProof.objects.create(
+            student=self.student,
+            transaction_id='receipt-access-test',
+            transaction_date='2026-01-01',
+            receipt_image=SimpleUploadedFile(
+                'receipt.png',
+                b'receipt-content',
+                content_type='image/png',
+            ),
+        )
+
+    def tearDown(self):
+        if self.payment.receipt_image:
+            self.payment.receipt_image.delete(save=False)
+
+    def test_student_and_finance_can_read_receipt_for_any_review_status(self):
+        client = APIClient()
+        client.force_authenticate(self.student_user)
+        receipt_url = f'/api/payments/{self.payment.id}/receipt/'
+
+        for payment_status in ['PENDING', 'VERIFIED', 'REJECTED']:
+            self.payment.status = payment_status
+            self.payment.save(update_fields=['status'])
+
+            payment_list = client.get('/api/payments/proofs/')
+            self.assertEqual(payment_list.status_code, 200)
+            self.assertEqual(payment_list.data[0]['status'], payment_status)
+            self.assertTrue(payment_list.data[0]['receipt_image'])
+
+            response = client.get(receipt_url)
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response['Content-Type'], 'image/png')
+            self.assertEqual(b''.join(response.streaming_content), b'receipt-content')
+
+        client.force_authenticate(self.finance_user)
+        payment_list = client.get('/api/payments/proofs/')
+        self.assertEqual(payment_list.status_code, 200)
+        self.assertEqual(payment_list.data[0]['status'], 'REJECTED')
+        self.assertTrue(payment_list.data[0]['receipt_image'])
+        response = client.get(receipt_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'image/png')
+        self.assertEqual(b''.join(response.streaming_content), b'receipt-content')
 
 
 class PaymentSubmissionEligibilityTests(TestCase):

@@ -739,7 +739,7 @@ class DepartmentDetailView(generics.RetrieveUpdateDestroyAPIView):
 # ============= REGISTRAR VIEWS =============
 
 class RegistrarStudentListView(generics.ListAPIView):
-    """List ONLY payment verified students for Registrar"""
+    """List student profiles for Registrar"""
     serializer_class = StudentProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
     
@@ -747,9 +747,7 @@ class RegistrarStudentListView(generics.ListAPIView):
         if self.request.user.role not in ['REGISTRAR', 'ADMIN']:
             return StudentProfile.objects.none()
         
-        queryset = StudentProfile.objects.filter(
-            payment_status='VERIFIED'
-        ).select_related('user')
+        queryset = StudentProfile.objects.select_related('user')
         
         department_filter = self.request.query_params.get('department')
         if department_filter:
@@ -2172,7 +2170,7 @@ class DepartmentDetailView(generics.RetrieveUpdateDestroyAPIView):
 # ============= REGISTRAR VIEWS =============
 
 class RegistrarStudentListView(generics.ListAPIView):
-    """List ONLY payment verified students for Registrar"""
+    """List student profiles for Registrar"""
     serializer_class = StudentProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
     
@@ -2180,9 +2178,7 @@ class RegistrarStudentListView(generics.ListAPIView):
         if self.request.user.role not in ['REGISTRAR', 'ADMIN']:
             return StudentProfile.objects.none()
         
-        queryset = StudentProfile.objects.filter(
-            payment_status='VERIFIED'
-        ).select_related('user')
+        queryset = StudentProfile.objects.select_related('user')
         
         department_filter = self.request.query_params.get('department')
         if department_filter:

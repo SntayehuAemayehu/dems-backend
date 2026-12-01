@@ -8,6 +8,52 @@ from accounts.models import StudentProfile, User
 from analytics.models import IDSequence, SystemConfig
 
 
+class RegistrarStudentListTests(TestCase):
+    def test_lists_students_with_real_profile_and_payment_states(self):
+        registrar = User.objects.create_user(
+            email='registrar@example.com',
+            password='test-password',
+            full_name='Test Registrar',
+            role='REGISTRAR',
+        )
+        pending_user = User.objects.create_user(
+            email='pending@example.com',
+            password='test-password',
+            full_name='Pending Student',
+            role='STUDENT',
+        )
+        verified_user = User.objects.create_user(
+            email='verified@example.com',
+            password='test-password',
+            full_name='Verified Student',
+            role='STUDENT',
+        )
+        pending_student = StudentProfile.objects.create(
+            user=pending_user,
+            student_id='STU-PENDING',
+            department='Computer Science',
+            payment_status='PENDING',
+        )
+        StudentProfile.objects.create(
+            user=verified_user,
+            student_id='STU-VERIFIED',
+            department='Software Engineering',
+            payment_status='VERIFIED',
+        )
+        client = APIClient()
+        client.force_authenticate(registrar)
+
+        response = client.get('/api/auth/registrar/students/')
+
+        self.assertEqual(response.status_code, 200)
+        students_by_id = {student['id']: student for student in response.data['results']}
+        pending_data = students_by_id[pending_student.id]
+        self.assertEqual(pending_data['payment_status'], 'PENDING')
+        self.assertEqual(pending_data['student_id'], 'STU-PENDING')
+        self.assertEqual(pending_data['department'], 'Computer Science')
+        self.assertEqual(pending_data['user']['full_name'], 'Pending Student')
+
+
 class StudentDocumentReviewTests(TestCase):
     def setUp(self):
         self.student_user = User.objects.create_user(

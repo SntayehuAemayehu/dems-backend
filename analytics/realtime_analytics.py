@@ -51,8 +51,13 @@ class RealtimeAnalyticsEngine:
             'active_enrollments': Enrollment.objects.filter(status='ACTIVE').count(),
             'total_exams': Exam.objects.count(),
             'submitted_exams': ExamAttempt.objects.filter(status__in=['SUBMITTED', 'GRADED']).count(),
-            'pending_payments': PaymentProof.objects.filter(status='PENDING').count(),
-            'verified_payments': PaymentProof.objects.filter(status='VERIFIED').count(),
+            'pending_payments': PaymentProof.objects.filter(
+                Q(status='PENDING') | Q(status='NEED_RESUBMISSION')
+            ).count(),
+            'verified_payments': PaymentProof.objects.filter(
+                status='VERIFIED',
+                is_rolled_back=False
+            ).count(),
         }
     
     def _get_user_analytics(self):
@@ -148,7 +153,7 @@ class RealtimeAnalyticsEngine:
         
         attempts = ExamAttempt.objects.filter(status__in=['SUBMITTED', 'GRADED'])
         for attempt in attempts:
-            if attempt.percentage:
+            if attempt.percentage is not None:
                 percentage = float(attempt.percentage)
                 if percentage <= 20:
                     score_ranges['0-20'] += 1
@@ -180,7 +185,7 @@ class RealtimeAnalyticsEngine:
                 2
             ),
             'total_attempts': attempts.count(),
-            'flagged_count': attempts.filter(status='FLAGGED').count()
+            'flagged_count': ExamAttempt.objects.filter(status='FLAGGED').count()
         }
     
     def _get_payment_analytics(self):
@@ -193,7 +198,9 @@ class RealtimeAnalyticsEngine:
         for month in range(1, 13):
             payments = PaymentProof.objects.filter(
                 verified_at__year=current_year,
-                verified_at__month=month
+                verified_at__month=month,
+                status='VERIFIED',
+                is_rolled_back=False,
             )
             monthly_payments[f"Month {month}"] = {
                 'count': payments.count(),
@@ -203,21 +210,30 @@ class RealtimeAnalyticsEngine:
         # Payment status breakdown
         status_breakdown = {
             'pending': PaymentProof.objects.filter(status='PENDING').count(),
-            'verified': PaymentProof.objects.filter(status='VERIFIED').count(),
-            'rejected': PaymentProof.objects.filter(status='REJECTED').count()
+            'need_resubmission': PaymentProof.objects.filter(status='NEED_RESUBMISSION').count(),
+            'verified': PaymentProof.objects.filter(
+                status='VERIFIED',
+                is_rolled_back=False
+            ).count(),
+            'rejected': PaymentProof.objects.filter(status='REJECTED').count(),
+            'rolled_back': PaymentProof.objects.filter(
+                Q(status='ROLLED_BACK') | Q(is_rolled_back=True)
+            ).count(),
         }
         
         # Revenue trends
         week_ago = timezone.now() - timedelta(days=7)
         revenue_week = PaymentProof.objects.filter(
             verified_at__gte=week_ago,
-            status='VERIFIED'
+            status='VERIFIED',
+            is_rolled_back=False,
         ).aggregate(total=Sum('amount'))['total'] or 0
         
         month_ago = timezone.now() - timedelta(days=30)
         revenue_month = PaymentProof.objects.filter(
             verified_at__gte=month_ago,
-            status='VERIFIED'
+            status='VERIFIED',
+            is_rolled_back=False,
         ).aggregate(total=Sum('amount'))['total'] or 0
         
         return {
@@ -226,7 +242,10 @@ class RealtimeAnalyticsEngine:
             'revenue_this_week': float(revenue_week),
             'revenue_this_month': float(revenue_month),
             'total_revenue': float(
-                PaymentProof.objects.filter(status='VERIFIED').aggregate(total=Sum('amount'))['total'] or 0
+                PaymentProof.objects.filter(
+                    status='VERIFIED',
+                    is_rolled_back=False
+                ).aggregate(total=Sum('amount'))['total'] or 0
             )
         }
     

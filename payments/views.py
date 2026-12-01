@@ -29,6 +29,7 @@ from accounts.models import StudentProfile, Department, RegistrationConfig
 from notifications.utils import send_notification
 from analytics.models import SystemConfig, FeeStructure
 import logging
+import mimetypes
 from decimal import Decimal, InvalidOperation
 import traceback
 import os
@@ -632,115 +633,50 @@ class PaymentProofUploadView(APIView):
 # payments/views.py - COMPLETE FIXED PaymentProofListView
 
 class PaymentProofListView(APIView):
-    """List payment proofs - WITH FULL ACCESS FOR FINANCE"""
+    """List payment proofs visible to the requesting role"""
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
         try:
             user = request.user
-            
-            # Build query with proper joins
-            sql = """
-                SELECT 
-                    pp.id,
-                    pp.transaction_id,
-                    pp.amount,
-                    pp.bank_name,
-                    pp.status,
-                    pp.receipt_image,
-                    pp.uploaded_at,
-                    pp.rejection_reason,
-                    pp.payment_type,
-                    pp.semester,
-                    pp.academic_year,
-                    pp.verified_at,
-                    u.id as student_user_id,
-                    u.full_name as student_name,
-                    sp.student_id,
-                    vu.full_name as verified_by_name
-                FROM payments_paymentproof pp
-                LEFT JOIN accounts_studentprofile sp ON pp.student_id = sp.id
-                LEFT JOIN accounts_user u ON sp.user_id = u.id
-                LEFT JOIN accounts_user vu ON pp.verified_by_id = vu.id
-            """
-            
-            where_clauses = []
-            params = []
-            
-            # STUDENT: Only see their own payments
+
+            queryset = PaymentProof.objects.select_related(
+                'student__user',
+                'verified_by',
+                'rolled_back_by',
+            )
+
             if user.role == 'STUDENT':
                 try:
                     student = StudentProfile.objects.get(user=user)
-                    where_clauses.append("pp.student_id = %s")
-                    params.append(student.id)
                 except StudentProfile.DoesNotExist:
                     return Response([], status=status.HTTP_200_OK)
-            
-            # FINANCE, ADMIN, REGISTRAR: See all payments
+                queryset = queryset.filter(student=student)
             elif user.role in ['FINANCE', 'ADMIN', 'REGISTRAR', 'DEPT_HEAD']:
                 status_filter = request.query_params.get('status')
                 if status_filter:
-                    where_clauses.append("pp.status = %s")
-                    params.append(status_filter)
-                
+                    queryset = queryset.filter(status=status_filter)
+
                 search = request.query_params.get('search')
                 if search:
-                    where_clauses.append("u.full_name LIKE %s")
-                    params.append(f'%{search}%')
-            
+                    queryset = queryset.filter(
+                        student__user__full_name__icontains=search
+                    )
             else:
                 return Response([], status=status.HTTP_200_OK)
-            
-            if where_clauses:
-                sql += " WHERE " + " AND ".join(where_clauses)
-            
-            sql += " ORDER BY pp.uploaded_at DESC"
-            
-            with connection.cursor() as cursor:
-                cursor.execute(sql, params)
-                rows = cursor.fetchall()
-            
-            # Build full URLs for receipt images
-            result = []
-            for row in rows:
-                receipt_url = None
-                if row[5]:  # receipt_image field
-                    try:
-                        # ✅ FIX: Build correct URL using MEDIA_URL
-                        # row[5] contains the relative path like "payment_receipts/filename.jpg"
-                        receipt_url = request.build_absolute_uri(
-                            settings.MEDIA_URL + str(row[5])
-                        )
-                    except Exception as e:
-                        print(f"Error building receipt URL: {e}")
-                        receipt_url = None
-                
-                amount = float(row[2]) if row[2] is not None else 0.0
-                
-                result.append({
-                    'id': row[0],
-                    'transaction_id': row[1] or '',
-                    'amount': amount,
-                    'bank_name': row[3] or '',
-                    'status': row[4] or 'PENDING',
-                    'receipt_image': receipt_url,
-                    'receipt_url': receipt_url,  # For frontend compatibility
-                    'uploaded_at': row[6].isoformat() if row[6] else None,
-                    'rejection_reason': row[7] or '',
-                    'payment_type': row[8] or 'SEMESTER',
-                    'semester': row[9] or '',
-                    'academic_year': row[10] or '',
-                    'verified_at': row[11].isoformat() if row[11] else None,
-                    'student_name': row[13] or 'Unknown',
-                    'student_id': row[14] or '',
-                    'verified_by': row[15] or None,
-                })
-            
-            return Response(result, status=status.HTTP_200_OK)
-            
-        except Exception as e:
-            print(f"Error in PaymentProofListView: {e}")
-            return Response([], status=status.HTTP_200_OK)
+
+            serializer = PaymentProofSerializer(
+                queryset,
+                many=True,
+                context={'request': request},
+            )
+            return Response(serializer.data, status=status.HTTP_200_OK)
+        except Exception:
+            logger.exception('Error listing payment proofs')
+            return Response(
+                {'error': 'Unable to retrieve payment proofs'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 # backend/payments/views.py
 # UPDATE PaymentProofVerifyView
 
@@ -1084,7 +1020,7 @@ class GenerateInvoiceView(APIView):
 # payments/views.py - Update PaymentReceiptView
 
 class PaymentReceiptView(APIView):
-    """Get payment receipt image URL"""
+    """Return a payment receipt file"""
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request, payment_id):
@@ -1123,20 +1059,11 @@ class PaymentReceiptView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        # ✅ FIX: Build correct URL using MEDIA_URL
-        receipt_url = request.build_absolute_uri(
-            settings.MEDIA_URL + str(payment.receipt_image)
+        content_type = mimetypes.guess_type(payment.receipt_image.name)[0]
+        return FileResponse(
+            payment.receipt_image.open('rb'),
+            content_type=content_type or 'application/octet-stream',
         )
-        
-        return Response({
-            'receipt_url': receipt_url,
-            'transaction_id': payment.transaction_id,
-            'student_name': payment.student.user.full_name,
-            'amount': str(payment.amount),
-            'status': payment.status,
-            'uploaded_at': payment.uploaded_at.isoformat() if payment.uploaded_at else None,
-            'bank_name': payment.bank_name
-        }, status=status.HTTP_200_OK)
 class CancelPaymentView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
