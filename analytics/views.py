@@ -2612,21 +2612,20 @@ class AdminDepartmentDetailView(APIView):
 
 class AdminBackupCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsAdminUser]
-    
+
     def post(self, request):
         import json
         import os
+        import logging
         from django.apps import apps
-        from django.core import serializers
-        
+        from django.http import HttpResponse
+
+        log = logging.getLogger(__name__)
+
         try:
-            backup_dir = os.path.join(settings.BASE_DIR, 'backups')
-            os.makedirs(backup_dir, exist_ok=True)
-            
             timestamp = timezone.now().strftime('%Y%m%d_%H%M%S')
             filename = f'backup_{timestamp}.json'
-            filepath = os.path.join(backup_dir, filename)
-            
+
             data = {}
             for app in ['accounts', 'courses', 'exams', 'payments', 'analytics']:
                 try:
@@ -2634,27 +2633,51 @@ class AdminBackupCreateView(APIView):
                     for model in app_models:
                         model_name = f"{app}.{model.__name__}"
                         data[model_name] = list(model.objects.all().values())
-                except:
-                    pass
-            
+                except Exception as e:
+                    log.warning(f"Backup skipped app {app}: {e}")
+
             data['timestamp'] = timestamp
             data['created_by'] = request.user.email
-            
-            with open(filepath, 'w') as f:
-                json.dump(data, f, default=str, indent=2)
-            
+
+            # Build the file in memory
+            payload = json.dumps(data, default=str, separators=(',', ':'))
+            size_kb = len(payload.encode('utf-8')) / 1024
+
             SystemLog.objects.create(
                 user=request.user,
                 action='BACKUP_CREATED',
                 details=f'Backup created: {filename} by {request.user.email}',
                 log_level='INFO'
             )
-            
+
+            # ✅ DOWNLOAD MODE: send the file straight to the admin's computer.
+            # Nothing is stored on the server (Render's disk is temporary).
+            if request.query_params.get('download') == '1':
+                response = HttpResponse(payload, content_type='application/json')
+                response['Content-Disposition'] = f'attachment; filename="{filename}"'
+                response['Access-Control-Expose-Headers'] = 'Content-Disposition'
+                response['Cache-Control'] = 'no-store'
+                return response
+
+            # Old behaviour (kept so the current button still works):
+            # also save a copy on the server disk. On Render this copy is TEMPORARY.
+            filepath = None
+            try:
+                backup_dir = os.path.join(settings.BASE_DIR, 'backups')
+                os.makedirs(backup_dir, exist_ok=True)
+                filepath = os.path.join(backup_dir, filename)
+                with open(filepath, 'w') as f:
+                    f.write(payload)
+            except OSError as e:
+                log.warning(f"Could not write backup to disk: {e}")
+
             return Response({
                 'message': 'Backup created successfully',
                 'filename': filename,
                 'created_at': timestamp,
-                'size': f'{os.path.getsize(filepath) / 1024:.1f} KB'
+                'size': f'{size_kb:.1f} KB',
+                'warning': 'This copy is stored on the server only temporarily. '
+                           'Use the download option to keep a safe copy.'
             })
         except Exception as e:
             return Response(
