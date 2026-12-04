@@ -32,6 +32,40 @@ class SystemLog(models.Model):
         return f"{self.action} - {self.created_at}"
 
 
+class GamificationEvent(models.Model):
+    EVENT_TYPES = [
+        ('COURSE_ENROLLMENT', 'Course enrollment'),
+        ('COURSE_COMPLETION', 'Course completion'),
+        ('EXAM_PASSED', 'Exam passed'),
+        ('EXAM_EXCELLENT', 'Excellent exam result'),
+        ('EXAM_PERFECT', 'Perfect exam result'),
+        ('ASSIGNMENT_SUBMITTED', 'Assignment submitted'),
+        ('ASSIGNMENT_EXCELLENT', 'Excellent assignment'),
+        ('DAILY_LOGIN', 'Daily login'),
+    ]
+
+    student = models.ForeignKey(
+        'accounts.StudentProfile',
+        on_delete=models.CASCADE,
+        related_name='gamification_events',
+    )
+    event_type = models.CharField(max_length=32, choices=EVENT_TYPES)
+    points = models.PositiveIntegerField()
+    source_key = models.CharField(max_length=180, unique=True)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['student', 'created_at']),
+            models.Index(fields=['student', 'event_type', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.student_id} - {self.event_type} (+{self.points})"
+
+
 # ============= DAILY ANALYTICS =============
 class DailyAnalytics(models.Model):
     date = models.DateField(unique=True)

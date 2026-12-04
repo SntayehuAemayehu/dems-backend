@@ -14,6 +14,7 @@ urlpatterns = [
     
     # Mark messages as read
     path('rooms/<int:room_id>/read/', views.MarkMessagesReadView.as_view(), name='mark-read'),
+    path('rooms/<int:room_id>/clear/', views.ClearChatHistoryView.as_view(), name='clear-chat-history'),
     
     # User Status
     path('status/', views.UserStatusView.as_view(), name='user-status'),

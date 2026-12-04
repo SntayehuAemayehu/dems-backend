@@ -56,3 +56,5 @@ twilio==9.3.0
 textbee
 # Security (For Argon2 password hashing)
 argon2-cffi
+
+django-ask-ai==0.1.0

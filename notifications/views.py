@@ -15,7 +15,9 @@ class NotificationListView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get_queryset(self):
-        return Notification.objects.filter(recipient=self.request.user)
+        return Notification.objects.filter(
+            recipient=self.request.user,
+        ).exclude(notification_type='CHAT_MESSAGE')
 
 
 class NotificationMarkReadView(APIView):
@@ -37,7 +39,13 @@ class NotificationMarkAllReadView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def post(self, request):
-        Notification.objects.filter(recipient=request.user, is_read=False).update(is_read=True, read_at=timezone.now())
+        Notification.objects.filter(
+            recipient=request.user,
+            is_read=False,
+        ).exclude(notification_type='CHAT_MESSAGE').update(
+            is_read=True,
+            read_at=timezone.now(),
+        )
         return Response({'message': 'All notifications marked as read'})
 
 
@@ -45,7 +53,10 @@ class UnreadCountView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
-        count = Notification.objects.filter(recipient=request.user, is_read=False).count()
+        count = Notification.objects.filter(
+            recipient=request.user,
+            is_read=False,
+        ).exclude(notification_type='CHAT_MESSAGE').count()
         return Response({'unread_count': count})
 
 

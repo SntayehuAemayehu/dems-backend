@@ -3130,7 +3130,10 @@ class AdaptiveLearningPathView(APIView):
     def get(self, request):
         try:
             student = StudentProfile.objects.get(user=request.user)
-            learning_path = adaptive_engine.create_learning_path(student)
+            learning_path = adaptive_engine.create_learning_path(
+                student,
+                target_goal=request.query_params.get('goal', 'graduation'),
+            )
             return Response(learning_path)
         except StudentProfile.DoesNotExist:
             return Response({'error': 'Student profile not found'}, status=404)
@@ -3154,10 +3157,12 @@ class LeaderboardView(APIView):
     def get(self, request):
         department = request.query_params.get('department')
         semester = request.query_params.get('semester')
+        search = request.query_params.get('search')
         leaderboard = gamification_engine.get_leaderboard(
             department=department,
             semester=semester,
-            limit=20
+            limit=20,
+            search=search,
         )
         return Response(leaderboard)
 

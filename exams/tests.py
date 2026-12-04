@@ -197,8 +197,10 @@ class StartExamViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response['Content-Type'], 'text/html; charset=utf-8')
         self.assertNotIn('attachment', response.get('Content-Disposition', ''))
-        self.assertIn('href="sebs://', response.content.decode())
-        self.assertIn('window.location.href', response.content.decode())
+        content = response.content.decode()
+        self.assertIn('window.location.replace("sebs://', content)
+        self.assertNotIn('Open this exam in Safe Exam Browser', content)
+        self.assertNotIn('Open Safe Exam Browser', content)
 
     def test_student_with_completed_enrollment_can_start_exam(self):
         enrollment = Enrollment.objects.get(student=self.student, course=self.course)

@@ -1,9 +1,7 @@
 # backend/services/ai_learning_assistant.py
 # COMPLETE FIXED AI LEARNING ASSISTANT WITH PERSONALIZATION
 
-import openai
 from django.utils import timezone
-from accounts.models import StudentProfile
 from courses.models import Enrollment
 import logging
 
@@ -13,7 +11,7 @@ class AILearningAssistant:
     """AI-powered learning assistant that provides personalized guidance"""
     
     def __init__(self):
-        self.model = "gpt-4"
+        pass
     
     def get_student_insights(self, student):
         """Get comprehensive insights about student's learning"""
@@ -33,10 +31,67 @@ class AILearningAssistant:
             'strengths': self._identify_strengths(student),
             'weaknesses': self._identify_weaknesses(student),
             'recommendations': self._generate_recommendations(student),
-            'next_best_actions': self._get_next_actions(student)
+            'next_best_actions': self._get_next_actions(student),
+            'performance_summary': self._get_performance_summary(student),
+            'data_basis': {
+                'completed_exam_count': self._completed_exam_count(student),
+                'active_course_count': active.count(),
+            },
         }
         
         return insights
+
+    def _completed_exam_count(self, student):
+        from exams.models import ExamAttempt
+
+        return ExamAttempt.objects.filter(
+            student=student,
+            status__in=['SUBMITTED', 'GRADED'],
+            percentage__isnull=False,
+        ).count()
+
+    def _get_performance_summary(self, student):
+        from exams.models import ExamAttempt
+
+        scores = list(
+            ExamAttempt.objects.filter(
+                student=student,
+                status__in=['SUBMITTED', 'GRADED'],
+                percentage__isnull=False,
+            ).order_by('start_time').values_list('percentage', flat=True)
+        )
+        values = [float(score) for score in scores]
+        if not values:
+            return {
+                'exam_count': 0,
+                'average_score': None,
+                'recent_average': None,
+                'trend': 'not_enough_data',
+                'change_points': None,
+            }
+
+        recent = values[-3:]
+        average_score = sum(values) / len(values)
+        recent_average = sum(recent) / len(recent)
+        if len(values) < 4:
+            trend = 'not_enough_data'
+            change_points = None
+        else:
+            previous_average = sum(values[-6:-3]) / len(values[-6:-3])
+            change_points = round(recent_average - previous_average, 1)
+            trend = (
+                'improving' if change_points >= 5
+                else 'needs_attention' if change_points <= -5
+                else 'stable'
+            )
+
+        return {
+            'exam_count': len(values),
+            'average_score': round(average_score, 1),
+            'recent_average': round(recent_average, 1),
+            'trend': trend,
+            'change_points': change_points,
+        }
     
     def _analyze_learning_patterns(self, student):
         """Analyze how the student learns best"""
@@ -75,7 +130,7 @@ class AILearningAssistant:
                     time_scores[period] = {'count': 0, 'scores': []}
                 
                 time_scores[period]['count'] += 1
-                if attempt.percentage:
+                if attempt.percentage is not None:
                     time_scores[period]['scores'].append(float(attempt.percentage))
         
         best_period = None
@@ -117,7 +172,7 @@ class AILearningAssistant:
         difficulty_scores = {}
         
         for attempt in attempts:
-            if attempt.percentage:
+            if attempt.percentage is not None:
                 if attempt.percentage >= 80:
                     difficulty = 'Easy'
                 elif attempt.percentage >= 60:
@@ -145,7 +200,7 @@ class AILearningAssistant:
     
     def _calculate_consistency(self, attempts):
         """Calculate how consistent the student is"""
-        scores = [float(a.percentage) for a in attempts if a.percentage]
+        scores = [float(a.percentage) for a in attempts if a.percentage is not None]
         
         if not scores:
             return {'score': 0, 'description': 'No data'}
@@ -236,6 +291,14 @@ class AILearningAssistant:
         weaknesses = self._identify_weaknesses(student)
         if weaknesses:
             recommendations.append(f"⚠️ Focus on improving in: {', '.join(w['code'] for w in weaknesses[:3])}")
+
+        performance = self._get_performance_summary(student)
+        if performance['trend'] == 'improving':
+            recommendations.append("📈 Your recent exam results are improving. Keep using the study habits that are working.")
+        elif performance['trend'] == 'needs_attention':
+            recommendations.append("🧭 Recent exam scores have dipped. Review missed questions and ask your instructor about difficult topics.")
+        elif performance['trend'] == 'not_enough_data':
+            recommendations.append("📊 Complete and submit more exams to unlock a reliable performance trend.")
         
         return recommendations
     
@@ -266,21 +329,26 @@ class AILearningAssistant:
         except:
             pass
         
-        # Check for pending assignments
+        # Check for submitted work before treating an assignment as pending.
         try:
             from courses.models import Assignment
             enrolled_courses = Enrollment.objects.filter(student=student, status='ACTIVE').values_list('course_id', flat=True)
             pending_assignments = Assignment.objects.filter(
-                course__in=enrolled_courses,
-                due_date__gt=timezone.now()
+                course__in=enrolled_courses
+            ).exclude(
+                submissions__student=student
             ).order_by('due_date')[:3]
             
             for assignment in pending_assignments:
                 days_until = (assignment.due_date - timezone.now()).days
                 actions.append({
                     'type': 'assignment',
-                    'title': f"📄 Submit: {assignment.title}",
-                    'details': f"Due in {days_until} days. Worth {assignment.total_marks} marks.",
+                    'title': f"📄 {'Overdue: ' if days_until < 0 else 'Submit: '}{assignment.title}",
+                    'details': (
+                        f"Overdue by {abs(days_until)} days. Worth {assignment.total_marks} marks."
+                        if days_until < 0
+                        else f"Due in {days_until} days. Worth {assignment.total_marks} marks."
+                    ),
                     'priority': 'high' if days_until < 2 else 'medium'
                 })
         except:

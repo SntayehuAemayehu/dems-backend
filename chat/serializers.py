@@ -2,7 +2,7 @@
 
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
-from .models import ChatRoom, Message, MessageAttachment, UserStatus
+from .models import ChatRoom, ChatRoomUserState, Message, MessageAttachment, UserStatus
 
 User = get_user_model()
 
@@ -76,7 +76,12 @@ class ChatRoomSerializer(serializers.ModelSerializer):
         return UserSerializer(obj.participants.all(), many=True).data
     
     def get_last_message(self, obj):
-        last_msg = obj.messages.filter(is_deleted=False).first()
+        queryset = obj.messages.filter(is_deleted=False)
+        request = self.context.get('request')
+        room_state = ChatRoomUserState.objects.filter(room=obj, user=request.user).first() if request else None
+        if room_state and room_state.cleared_at:
+            queryset = queryset.filter(created_at__gt=room_state.cleared_at)
+        last_msg = queryset.first()
         if last_msg:
             return MessageSerializer(last_msg).data
         return None
@@ -84,7 +89,11 @@ class ChatRoomSerializer(serializers.ModelSerializer):
     def get_unread_count(self, obj):
         request = self.context.get('request')
         if request and request.user.is_authenticated:
-            return obj.unread_count(request.user)
+            queryset = obj.messages.filter(is_read=False, is_deleted=False).exclude(sender=request.user)
+            room_state = ChatRoomUserState.objects.filter(room=obj, user=request.user).first()
+            if room_state and room_state.cleared_at:
+                queryset = queryset.filter(created_at__gt=room_state.cleared_at)
+            return queryset.count()
         return 0
 
 

@@ -40,7 +40,7 @@ class CertificateService:
                 total_credits += credits
         return round(total_points / total_credits, 2) if total_credits else None
 
-    def generate_course_certificate(self, student, enrollment):
+    def generate_course_certificate(self, student, enrollment, certification_id=None):
         """Generate a transcript listing all courses enrolled by the student."""
         from certificates.models import Certificate
 
@@ -287,7 +287,7 @@ class CertificateService:
         ]))
         story.append(signature_table)
 
-        certification_id = self.generate_certification_id(student, enrollment)
+        certification_id = certification_id or self.generate_certification_id(student, enrollment)
         footer_style = ParagraphStyle(
             name='CertificateFooter',
             parent=styles['Normal'],

@@ -2878,12 +2878,8 @@ class SEBDownloadView(APIView):
             response = HttpResponse(
                 format_html(
                     '<!doctype html><html lang="en"><meta charset="utf-8">'
-                    '<title>Open exam in Safe Exam Browser</title><body>'
-                    '<main><h1>Open this exam in Safe Exam Browser</h1>'
-                    '<p>The exam configuration is only provided to Safe Exam Browser. '
-                    'Use the button below to open it there.</p>'
-                    '<a id="open-seb" href="{}">Open Safe Exam Browser</a></main>'
-                    '<script>window.location.href = document.getElementById("open-seb").href;</script>'
+                    '<title></title><body>'
+                    '<script>window.location.replace("{}");</script>'
                     '</body></html>',
                     launch_url,
                 ),

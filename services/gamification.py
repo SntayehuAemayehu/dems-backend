@@ -1,278 +1,316 @@
-# backend/services/gamification.py
-# COMPLETE GAMIFICATION SYSTEM
+from datetime import timedelta
+
+from django.db.models import Sum
+from django.utils import timezone
 
 from accounts.models import StudentProfile
-from courses.models import Enrollment
+from analytics.models import GamificationEvent
+from courses.models import AssignmentSubmission, Enrollment
 from exams.models import ExamAttempt
-from django.db.models import Sum, Avg, Count
-from django.utils import timezone
-from datetime import timedelta
-from collections import defaultdict
-import json
-import logging
 
-logger = logging.getLogger(__name__)
 
 class GamificationEngine:
-    """Gamification system with points, badges, and leaderboards"""
-    
-    def __init__(self):
-        # Point system
-        self.point_system = {
-            'course_enrollment': 50,
-            'course_completion': 200,
-            'exam_passed': 100,
-            'exam_excellent': 150,
-            'assignment_submitted': 30,
-            'assignment_excellent': 80,
-            'login_streak': 20,
-            'perfection': 500,  # 100% on exam
-            'live_class_attended': 40,
-            'forum_post': 10,
-            'forum_answer': 25,
-            'peer_help': 20,
-            'weekly_goal': 100,
-        }
-        
-        # Badge thresholds
-        self.badge_system = {
-            'beginner': {'points': 100, 'icon': '🌱', 'title': 'Beginner Learner'},
-            'active': {'points': 500, 'icon': '📚', 'title': 'Active Learner'},
-            'dedicated': {'points': 1000, 'icon': '🎯', 'title': 'Dedicated Learner'},
-            'excellent': {'points': 2000, 'icon': '⭐', 'title': 'Excellent Learner'},
-            'scholar': {'points': 5000, 'icon': '🎓', 'title': 'Academic Scholar'},
-            'master': {'points': 10000, 'icon': '🏆', 'title': 'Learning Master'},
-        }
-    
+    point_system = {
+        'course_enrollment': 50,
+        'course_completion': 200,
+        'exam_passed': 100,
+        'exam_excellent': 150,
+        'exam_perfect': 500,
+        'assignment_submitted': 30,
+        'assignment_excellent': 80,
+        'daily_login': 20,
+    }
+
+    badge_system = {
+        'beginner': {'points': 100, 'icon': '🌱', 'title': 'Beginner Learner'},
+        'active': {'points': 500, 'icon': '📚', 'title': 'Active Learner'},
+        'dedicated': {'points': 1000, 'icon': '🎯', 'title': 'Dedicated Learner'},
+        'excellent': {'points': 2000, 'icon': '⭐', 'title': 'Excellent Learner'},
+        'scholar': {'points': 5000, 'icon': '🎓', 'title': 'Academic Scholar'},
+        'master': {'points': 10000, 'icon': '🏆', 'title': 'Learning Master'},
+    }
+
+    levels = [
+        (100, 1, 'Novice'),
+        (500, 2, 'Explorer'),
+        (1000, 3, 'Achiever'),
+        (2500, 4, 'Scholar'),
+        (5000, 5, 'Expert'),
+        (10000, 6, 'Master'),
+    ]
+
+    def _sync_student_activity(self, student):
+        events = []
+        enrollments = Enrollment.objects.filter(
+            student=student, status__in=['ACTIVE', 'COMPLETED']
+        ).select_related('course').only('id', 'status', 'course__title')
+        for enrollment in enrollments:
+            events.append(GamificationEvent(
+                student=student,
+                event_type='COURSE_ENROLLMENT',
+                points=self.point_system['course_enrollment'],
+                source_key=f'enrollment:{enrollment.id}:started',
+                details={'title': f'Enrolled: {enrollment.course.title}', 'type': 'course'},
+            ))
+            if enrollment.status == 'COMPLETED':
+                events.append(GamificationEvent(
+                    student=student,
+                    event_type='COURSE_COMPLETION',
+                    points=self.point_system['course_completion'],
+                    source_key=f'enrollment:{enrollment.id}:completed',
+                    details={'title': f'Completed: {enrollment.course.title}', 'type': 'course'},
+                ))
+
+        attempts = ExamAttempt.objects.filter(
+            student=student, status__in=['SUBMITTED', 'GRADED']
+        ).select_related('exam').only(
+            'id', 'passed', 'percentage', 'exam__title',
+        )
+        for attempt in attempts:
+            if attempt.passed:
+                events.append(GamificationEvent(
+                    student=student,
+                    event_type='EXAM_PASSED',
+                    points=self.point_system['exam_passed'],
+                    source_key=f'exam-attempt:{attempt.id}:passed',
+                    details={'title': f'Passed exam: {attempt.exam.title}', 'type': 'exam'},
+                ))
+            if attempt.percentage is not None and attempt.percentage >= 80:
+                events.append(GamificationEvent(
+                    student=student,
+                    event_type='EXAM_EXCELLENT',
+                    points=self.point_system['exam_excellent'],
+                    source_key=f'exam-attempt:{attempt.id}:excellent',
+                    details={'title': f'Excellent exam: {attempt.exam.title}', 'type': 'exam'},
+                ))
+            if attempt.percentage is not None and attempt.percentage >= 100:
+                events.append(GamificationEvent(
+                    student=student,
+                    event_type='EXAM_PERFECT',
+                    points=self.point_system['exam_perfect'],
+                    source_key=f'exam-attempt:{attempt.id}:perfect',
+                    details={'title': f'Perfect score: {attempt.exam.title}', 'type': 'exam'},
+                ))
+
+        submissions = AssignmentSubmission.objects.filter(
+            student=student
+        ).select_related('assignment').only(
+            'id', 'marks_obtained', 'assignment__title',
+            'assignment__total_marks',
+        )
+        for submission in submissions:
+            events.append(GamificationEvent(
+                student=student,
+                event_type='ASSIGNMENT_SUBMITTED',
+                points=self.point_system['assignment_submitted'],
+                source_key=f'assignment-submission:{submission.id}:submitted',
+                details={'title': f'Submitted: {submission.assignment.title}', 'type': 'assignment'},
+            ))
+            total_marks = submission.assignment.total_marks
+            if (
+                submission.marks_obtained is not None
+                and total_marks
+                and submission.marks_obtained / total_marks >= 0.8
+            ):
+                events.append(GamificationEvent(
+                    student=student,
+                    event_type='ASSIGNMENT_EXCELLENT',
+                    points=self.point_system['assignment_excellent'],
+                    source_key=f'assignment-submission:{submission.id}:excellent',
+                    details={'title': f'Excellent work: {submission.assignment.title}', 'type': 'assignment'},
+                ))
+
+        GamificationEvent.objects.bulk_create(events, ignore_conflicts=True)
+
+    def record_daily_login(self, student, login_date=None):
+        login_date = login_date or timezone.localdate()
+        _, created = GamificationEvent.objects.get_or_create(
+            source_key=f'daily-login:{student.id}:{login_date.isoformat()}',
+            defaults={
+                'student': student,
+                'event_type': 'DAILY_LOGIN',
+                'points': self.point_system['daily_login'],
+                'details': {'type': 'login', 'title': 'Daily login'},
+            },
+        )
+        return created
+
+    def _calculate_total_points(self, student):
+        return self._points_for_students([student]).get(student.id, 0)
+
+    def _points_for_students(self, students):
+        students = list(students)
+        for student in students:
+            self._sync_student_activity(student)
+        totals = GamificationEvent.objects.filter(
+            student_id__in=[student.id for student in students]
+        ).values('student_id').annotate(total=Sum('points'))
+        return {row['student_id']: row['total'] or 0 for row in totals}
+
     def get_student_profile(self, student):
-        """Get gamification profile for student"""
         total_points = self._calculate_total_points(student)
-        badges = self._get_earned_badges(total_points)
-        rank = self._get_rank(student, total_points)
-        streak = self._get_login_streak(student)
-        recent_achievements = self._get_recent_achievements(student)
-        
         return {
             'student_id': student.id,
             'name': student.user.full_name,
             'total_points': total_points,
-            'rank': rank,
+            'rank': self._get_rank(student, total_points),
             'level': self._get_level(total_points),
-            'badges': badges,
-            'login_streak': streak,
-            'achievements': recent_achievements,
+            'badges': self._get_badges(total_points),
+            'login_streak': self._get_login_streak(student),
+            'achievements': self._get_recent_achievements(student),
             'next_level_points': self._get_next_level_points(total_points),
-            'progress_to_next_level': self._get_progress_percentage(total_points)
+            'progress_to_next_level': self._get_progress_percentage(total_points),
         }
-    
-    def _calculate_total_points(self, student):
-        """Calculate total points for a student"""
-        points = 0
-        
-        # Course enrollments
-        enrollments = Enrollment.objects.filter(student=student, status='ACTIVE')
-        points += enrollments.count() * self.point_system['course_enrollment']
-        
-        # Completed courses
-        completed = Enrollment.objects.filter(student=student, status='COMPLETED')
-        points += completed.count() * self.point_system['course_completion']
-        
-        # Exam performance
-        attempts = ExamAttempt.objects.filter(student=student, status__in=['SUBMITTED', 'GRADED'])
-        passed_attempts = attempts.filter(passed=True)
-        points += passed_attempts.count() * self.point_system['exam_passed']
-        
-        # Excellent performance (80%+)
-        excellent = attempts.filter(percentage__gte=80)
-        points += excellent.count() * self.point_system['exam_excellent']
-        
-        # Perfect scores
-        perfect = attempts.filter(percentage=100)
-        points += perfect.count() * self.point_system['perfection']
-        
-        return points
-    
-    def _get_earned_badges(self, total_points):
-        """Get badges earned based on points"""
-        earned = []
-        
-        for badge_id, config in self.badge_system.items():
-            if total_points >= config['points']:
-                earned.append({
-                    'id': badge_id,
-                    'title': config['title'],
-                    'icon': config['icon'],
-                    'points_required': config['points'],
-                    'earned': True
-                })
-        
-        return earned
-    
-    def _get_level(self, total_points):
-        """Determine current level"""
-        levels = [
-            (100, 1, "Novice"),
-            (500, 2, "Explorer"),
-            (1000, 3, "Achiever"),
-            (2500, 4, "Scholar"),
-            (5000, 5, "Expert"),
-            (10000, 6, "Master"),
-        ]
-        
-        for points, level_num, name in levels:
-            if total_points < points:
-                return {
-                    'level': level_num,
-                    'name': name,
-                    'total_points': points
-                }
-        
-        return {'level': 6, 'name': 'Master', 'total_points': 10000}
-    
-    def _get_rank(self, student, total_points):
-        """Get student's rank among all students"""
-        
-        # Get all students with their points
-        all_students = StudentProfile.objects.filter(is_enrolled=True)
-        student_points = []
-        
-        for s in all_students:
-            points = self._calculate_total_points(s)
-            student_points.append({'id': s.id, 'points': points})
-        
-        # Sort by points
-        student_points.sort(key=lambda x: x['points'], reverse=True)
-        
-        # Find student's rank
-        for i, sp in enumerate(student_points):
-            if sp['id'] == student.id:
-                return {
-                    'rank': i + 1,
-                    'total_students': len(student_points),
-                    'percentile': round((i + 1) / len(student_points) * 100, 1)
-                }
-        
-        return {'rank': len(student_points), 'total_students': len(student_points), 'percentile': 100}
-    
-    def _get_login_streak(self, student):
-        """Calculate login streak"""
-        # This would need login history tracking
-        # For now, use last_login as a proxy
-        last_login = student.user.last_login
-        
-        if last_login and (timezone.now() - last_login).days <= 1:
-            # Basic streak (you would need more data for accurate streak)
-            return {
-                'current_streak': 1,
-                'best_streak': 1,
-                'description': "🔥 Keep it going!"
+
+    def _get_badges(self, total_points):
+        return [
+            {
+                'id': badge_id,
+                'title': config['title'],
+                'icon': config['icon'],
+                'points_required': config['points'],
+                'earned': total_points >= config['points'],
+                'points_remaining': max(config['points'] - total_points, 0),
             }
-        
+            for badge_id, config in self.badge_system.items()
+        ]
+
+    def _get_level(self, total_points):
+        for threshold, level, name in self.levels:
+            if total_points < threshold:
+                return {'level': level, 'name': name, 'total_points': threshold}
+        return {'level': 6, 'name': 'Master', 'total_points': 10000}
+
+    def _eligible_students(self):
+        return StudentProfile.objects.filter(
+            is_enrolled=True, leaderboard_visible=True
+        ).select_related('user')
+
+    def _get_rank(self, student, total_points):
+        students = list(self._eligible_students())
+        if not student.leaderboard_visible:
+            return {
+                'rank': None,
+                'total_students': len(students),
+                'percentile': None,
+            }
+        points_by_student = self._points_for_students(students)
+        rank = 1 + sum(points > total_points for points in points_by_student.values())
         return {
-            'current_streak': 0,
-            'best_streak': 0,
-            'description': "Login today to start a streak!"
+            'rank': rank,
+            'total_students': len(points_by_student),
+            'percentile': round(rank / len(points_by_student) * 100, 1) if points_by_student else None,
         }
-    
+
+    def _get_login_streak(self, student):
+        dates = set(
+            timezone.localtime(event.created_at).date()
+            for event in GamificationEvent.objects.filter(
+                student=student, event_type='DAILY_LOGIN'
+            ).only('created_at')
+        )
+        today = timezone.localdate()
+        current_streak = 0
+        day = today if today in dates else today - timedelta(days=1)
+        while day in dates:
+            current_streak += 1
+            day -= timedelta(days=1)
+
+        best_streak = 0
+        streak = 0
+        previous_day = None
+        for date in sorted(dates):
+            streak = streak + 1 if previous_day and date == previous_day + timedelta(days=1) else 1
+            best_streak = max(best_streak, streak)
+            previous_day = date
+
+        return {
+            'current_streak': current_streak,
+            'best_streak': best_streak,
+            'description': 'Keep it going!' if current_streak else 'Log in today to start a streak.',
+        }
+
     def _get_recent_achievements(self, student):
-        """Get recent achievements"""
-        achievements = []
-        
-        # Recent exam achievements
-        recent_attempts = ExamAttempt.objects.filter(
-            student=student,
-            start_time__gte=timezone.now() - timedelta(days=30)
-        )
-        
-        for attempt in recent_attempts[:3]:
-            if attempt.passed:
-                achievements.append({
-                    'type': 'exam',
-                    'title': f"📝 Passed: {attempt.exam.title}",
-                    'date': attempt.start_time.date().isoformat(),
-                    'points': self.point_system['exam_passed']
-                })
-        
-        # Recent course completions
-        recent_completed = Enrollment.objects.filter(
-            student=student,
-            status='COMPLETED',
-            enrollment_date__gte=timezone.now() - timedelta(days=60)
-        )
-        
-        for enrollment in recent_completed[:3]:
-            achievements.append({
-                'type': 'course',
-                'title': f"🎓 Completed: {enrollment.course.title}",
-                'date': enrollment.enrollment_date.isoformat(),
-                'points': self.point_system['course_completion']
-            })
-        
-        return achievements
-    
+        events = GamificationEvent.objects.filter(student=student).exclude(
+            event_type='DAILY_LOGIN'
+        )[:6]
+        return [
+            {
+                'type': event.details.get('type', event.event_type.lower()),
+                'title': event.details.get('title', event.get_event_type_display()),
+                'date': timezone.localtime(event.created_at).date().isoformat(),
+                'points': event.points,
+            }
+            for event in events
+        ]
+
     def _get_next_level_points(self, total_points):
-        """Get points needed for next level"""
-        levels = [100, 500, 1000, 2500, 5000, 10000]
-        
-        for points in levels:
-            if total_points < points:
-                return points
-        
-        return 10000
-    
+        return next(
+            (threshold for threshold, _, _ in self.levels if total_points < threshold),
+            10000,
+        )
+
     def _get_progress_percentage(self, total_points):
-        """Get progress percentage to next level"""
-        current_level_points = 0
         next_level_points = self._get_next_level_points(total_points)
-        
-        levels = [100, 500, 1000, 2500, 5000]
-        
-        for points in levels:
-            if total_points >= points:
-                current_level_points = points
-        
-        if next_level_points == current_level_points:
+        previous_thresholds = [
+            threshold for threshold, _, _ in self.levels
+            if threshold <= total_points
+        ]
+        current_level_points = previous_thresholds[-1] if previous_thresholds else 0
+        if total_points >= 10000:
             return 100
-        
-        progress = ((total_points - current_level_points) / (next_level_points - current_level_points)) * 100
-        return round(min(progress, 100), 1)
-    
-    def get_leaderboard(self, department=None, semester=None, limit=20):
-        """Get leaderboard"""
-        
-        students = StudentProfile.objects.filter(is_enrolled=True)
-        
+        return round(
+            (total_points - current_level_points)
+            / (next_level_points - current_level_points) * 100,
+            1,
+        )
+
+    def get_leaderboard(self, department=None, semester=None, limit=20, search=None):
+        students = self._eligible_students()
         if department:
-            students = students.filter(department=department)
-        
+            students = students.filter(department__iexact=department)
         if semester:
             students = students.filter(current_semester=semester)
-        
-        leaderboard = []
-        for student in students:
-            total_points = self._calculate_total_points(student)
-            
-            if student.student_id:
-                leaderboard.append({
-                    'rank': 0,  # Will be set after sorting
-                    'student_id': student.id,
-                    'name': student.user.full_name,
-                    'student_number': student.student_id,
-                    'department': student.department,
-                    'semester': student.current_semester,
-                    'points': total_points,
-                    'level': self._get_level(total_points)['name'],
-                    'cgpa': float(student.cgpa or 0)
-                })
-        
-        # Sort by points
-        leaderboard.sort(key=lambda x: x['points'], reverse=True)
-        
-        # Assign ranks
-        for i, entry in enumerate(leaderboard[:limit]):
-            entry['rank'] = i + 1
-        
-        return leaderboard[:limit]
 
-# Singleton
+        students = list(students)
+        points_by_student = self._points_for_students(students)
+        entries = []
+        student_numbers = {}
+        for student in students:
+            points = points_by_student.get(student.id, 0)
+            student_numbers[student.id] = (student.student_id or '').casefold()
+            entries.append({
+                'student_id': student.id,
+                'name': student.user.full_name,
+                'student_number': (
+                    f'••••{student.student_id[-4:]}'
+                    if student.student_id else ''
+                ),
+                'department': student.department,
+                'semester': student.current_semester,
+                'points': points,
+                'level': self._get_level(points)['name'],
+                'cgpa': float(student.cgpa or 0),
+            })
+
+        entries.sort(key=lambda entry: (-entry['points'], entry['name'].casefold()))
+        previous_points = None
+        current_rank = 0
+        for index, entry in enumerate(entries):
+            if entry['points'] != previous_points:
+                current_rank = index + 1
+                previous_points = entry['points']
+            entry['rank'] = current_rank
+
+        if search:
+            term = search.casefold().strip()
+            entries = [
+                entry for entry in entries
+                if term in entry['name'].casefold()
+                or term in (entry['department'] or '').casefold()
+                or term in student_numbers[entry['student_id']]
+            ]
+        return entries[:max(1, min(int(limit), 100))]
+
+
 gamification_engine = GamificationEngine()

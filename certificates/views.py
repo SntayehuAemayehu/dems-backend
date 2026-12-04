@@ -1,4 +1,7 @@
 # dems-backend/certificates/views.py
+from io import BytesIO
+import logging
+
 from django.core.files.base import ContentFile
 from django.http import FileResponse, Http404
 from rest_framework import permissions
@@ -11,6 +14,8 @@ from services.certificate_service import certificate_service
 from courses.models import Enrollment
 from django.utils import timezone
 from decimal import Decimal
+
+logger = logging.getLogger(__name__)
 
 
 class MyCertificatesView(APIView):
@@ -146,8 +151,28 @@ class CertificateDownloadView(APIView):
         except Certificate.DoesNotExist:
             raise Http404("Certificate not found")
 
+        pdf_file = None
+        if cert.pdf_file and cert.pdf_file.name:
+            try:
+                if cert.pdf_file.storage.exists(cert.pdf_file.name):
+                    pdf_file = cert.pdf_file.open('rb')
+            except (FileNotFoundError, OSError, ValueError):
+                logger.warning(
+                    "Stored PDF missing for certificate %s; regenerating it",
+                    cert.certification_id,
+                    exc_info=True,
+                )
+
+        if pdf_file is None:
+            generated = certificate_service.generate_course_certificate(
+                cert.student,
+                cert.enrollment,
+                certification_id=cert.certification_id,
+            )
+            pdf_file = BytesIO(generated['pdf'])
+
         return FileResponse(
-            cert.pdf_file.open('rb'),
+            pdf_file,
             as_attachment=True,
             filename=f"certificate_{cert.course.course_code}.pdf",
             content_type='application/pdf',

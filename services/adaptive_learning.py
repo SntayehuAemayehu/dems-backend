@@ -3,8 +3,9 @@
 
 from .ai_learning_assistant import AILearningAssistant
 from accounts.models import StudentProfile
-from courses.models import Course, Enrollment
+from courses.models import Assignment, Course, Enrollment
 from exams.models import Exam, ExamAttempt
+from django.utils import timezone
 import logging
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,9 @@ class AdaptiveLearningEngine:
         """
         Create personalized learning path based on student's current progress
         """
+        if target_goal not in {'graduation', 'improve_cgpa', 'exam_readiness'}:
+            target_goal = 'graduation'
+
         # Get student's current state
         current_state = self._get_student_state(student)
         
@@ -27,12 +31,18 @@ class AdaptiveLearningEngine:
             'student': student.user.full_name,
             'current_semester': student.current_semester,
             'current_cgpa': float(student.cgpa or 0),
+            'target_goal': target_goal,
+            'progress': {
+                'completed_courses': current_state['completed_courses'],
+                'active_courses': current_state['active_courses'],
+                'total_credits': student.total_credits,
+            },
             'recommended_courses': self._recommend_courses(student, current_state),
             'study_plan': self._create_study_plan(student),
             'skill_gaps': self._identify_skill_gaps(student),
             'accelerated_paths': self._get_acceleration_options(student),
             'support_recommendations': self._get_support_recommendations(student),
-            'milestones': self._create_milestones(student)
+            'milestones': self._create_milestones(student, target_goal)
         }
         
         return path
@@ -127,18 +137,44 @@ class AdaptiveLearningEngine:
         # Get active courses
         active_courses = Enrollment.objects.filter(
             student=student, status='ACTIVE'
-        ).select_related('course')
+        ).select_related('course').order_by('course__course_code')
         
         plan = []
         
+        now = timezone.now()
         for i, enrollment in enumerate(active_courses):
             course = enrollment.course
+            assignment = Assignment.objects.filter(
+                course=course,
+                due_date__gt=now,
+            ).exclude(
+                submissions__student=student
+            ).order_by('due_date').first()
+            exam = Exam.objects.filter(
+                course=course,
+                is_published=True,
+                start_time__gt=now,
+            ).order_by('start_time').first()
+            focus = self._get_course_focus(enrollment)
+            deadline = None
+            priority = 'normal'
+            if assignment and (not exam or assignment.due_date <= exam.start_time):
+                focus = f"Complete assignment: {assignment.title}"
+                deadline = assignment.due_date
+                priority = 'high' if (deadline - now).days <= 2 else 'normal'
+            elif exam:
+                focus = f"Prepare for exam: {exam.title}"
+                deadline = exam.start_time
+                priority = 'high' if (deadline - now).days <= 3 else 'normal'
+
             plan.append({
                 'day': f"Day {i + 1}",
                 'course': course.title,
                 'code': course.course_code,
-                'focus': self._get_course_focus(enrollment),
-                'estimated_time': f"{course.credit_hours * 2} hours"
+                'focus': focus,
+                'estimated_time': f"{max(course.credit_hours * 2, 1)} hours",
+                'deadline': deadline.isoformat() if deadline else None,
+                'priority': priority,
             })
         
         return plan
@@ -218,13 +254,47 @@ class AdaptiveLearningEngine:
         
         return support
     
-    def _create_milestones(self, student):
+    def _create_milestones(self, student, target_goal='graduation'):
         """Create learning milestones"""
         milestones = []
         
         current_semester = student.current_semester
         cgpa = float(student.cgpa or 0)
         
+        if target_goal == 'improve_cgpa':
+            target_cgpa = min(round(cgpa + 0.2, 2), 4.0)
+            milestones.append({
+                'type': 'short_term',
+                'title': "Raise your CGPA",
+                'description': f"Target a CGPA of {target_cgpa:.2f} by improving results in your current courses.",
+                'target': "Next grade update",
+            })
+            return milestones
+
+        if target_goal == 'exam_readiness':
+            now = timezone.now()
+            upcoming_exam = Exam.objects.filter(
+                course__enrollments__student=student,
+                course__enrollments__status='ACTIVE',
+                is_published=True,
+                start_time__gt=now,
+            ).order_by('start_time').first()
+            if upcoming_exam:
+                milestones.append({
+                    'type': 'short_term',
+                    'title': f"Prepare for {upcoming_exam.title}",
+                    'description': f"Review the course material before your {upcoming_exam.course.course_code} exam.",
+                    'target': upcoming_exam.start_time.strftime('%b %d, %Y'),
+                })
+            else:
+                milestones.append({
+                    'type': 'short_term',
+                    'title': "Build exam readiness",
+                    'description': "Review your active courses and complete practice work before the next exam is scheduled.",
+                    'target': "This week",
+                })
+            return milestones
+
         # Academic milestones
         milestones.append({
             'type': 'short_term',

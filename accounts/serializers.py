@@ -187,7 +187,7 @@ class StudentProfileSerializer(serializers.ModelSerializer):
             'id', 'user', 'student_id', 'date_of_birth', 'gender', 'address',
             'enrollment_date', 'year', 'current_semester', 'department', 'program',
             'cgpa', 'total_credits', 'payment_status', 'documents_verified',
-            'is_enrolled', 'grade_8_certificate', 'grade_12_certificate',
+            'is_enrolled', 'leaderboard_visible', 'grade_8_certificate', 'grade_12_certificate',
             'transcript', 'other_documents', 'documents_submitted',
             'documents_status', 'documents_rejection_reason',
             'documents_verified_at', 'registration_complete', 'registration_type',

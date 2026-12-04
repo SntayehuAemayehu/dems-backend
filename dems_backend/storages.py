@@ -7,6 +7,7 @@ One Cloudinary storage for EVERYTHING the project saves:
 """
 import os
 
+import cloudinary
 import cloudinary.uploader
 from cloudinary_storage.storage import MediaCloudinaryStorage, RESOURCE_TYPES
 from django.core.files.uploadedfile import UploadedFile
@@ -43,6 +44,13 @@ class SmartCloudinaryStorage(MediaCloudinaryStorage):
         if response.get('resource_type') in ('image', 'video') and response.get('format'):
             return f"{public_id}.{response['format']}"
         return public_id
+
+    def _get_url(self, name):
+        resource = cloudinary.CloudinaryResource(
+            name,
+            default_resource_type=self._get_resource_type(name),
+        )
+        return resource.url
 
     def delete(self, name):
         resource_type = self._get_resource_type(name)

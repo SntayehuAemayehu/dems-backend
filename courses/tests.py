@@ -2,7 +2,7 @@ from unittest.mock import Mock, patch
 from decimal import Decimal
 
 import requests
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -17,6 +17,27 @@ from courses.models import (
     Enrollment,
 )
 from exams.models import Exam, ExamAttempt
+from dems_backend.storages import SmartCloudinaryStorage
+
+
+class SmartCloudinaryStorageTests(SimpleTestCase):
+    @patch('dems_backend.storages.cloudinary.CloudinaryResource')
+    def test_file_urls_use_the_stored_cloudinary_public_id_as_is(self, cloudinary_resource):
+        cloudinary_resource.return_value.url = (
+            'https://res.cloudinary.com/demo/raw/upload/v1/assignments/task.pdf'
+        )
+        storage = SmartCloudinaryStorage()
+
+        url = storage.url('assignments/task.pdf')
+
+        self.assertEqual(
+            url,
+            'https://res.cloudinary.com/demo/raw/upload/v1/assignments/task.pdf',
+        )
+        cloudinary_resource.assert_called_once_with(
+            'assignments/task.pdf',
+            default_resource_type='raw',
+        )
 
 
 class StudentCourseContentTests(TestCase):

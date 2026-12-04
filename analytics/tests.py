@@ -1,11 +1,16 @@
 from unittest.mock import patch
 
+from datetime import timedelta
+
 from django.http import HttpResponse
 from django.test import RequestFactory, TestCase
+from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from accounts.models import StudentProfile, User
-from analytics.models import SystemLog
+from accounts.models import Department, StudentProfile, User
+from analytics.models import GamificationEvent, SystemLog
+from courses.models import Assignment, AssignmentSubmission, Course, Enrollment
+from exams.models import Exam, ExamAttempt
 from analytics.views import (
     AdminLogsView,
     AdminUserDetailView,
@@ -14,6 +19,195 @@ from analytics.views import (
     RealtimeDashboardView,
 )
 from middleware.activity_log import ActivityLogMiddleware
+from services.ai_learning_assistant import AILearningAssistant
+from services.gamification import GamificationEngine
+
+
+class StudentFeatureServiceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='learner@example.test',
+            password='test-password',
+            full_name='Learner One',
+            role='STUDENT',
+        )
+        self.student = StudentProfile.objects.create(
+            user=self.user,
+            student_id='ST-1001',
+            department='Computer Science',
+            current_semester=1,
+            is_enrolled=True,
+        )
+        self.department = Department.objects.create(
+            name='Computer Science',
+            code='CS',
+        )
+        self.factory = APIRequestFactory()
+        self.course = Course.objects.create(
+            course_code='CS101',
+            title='Foundations',
+            department=self.department,
+            semester='1',
+            is_active=True,
+            is_approved=True,
+        )
+
+    def test_activity_rewards_are_idempotent_and_include_assignment_points(self):
+        active_course = Course.objects.create(
+            course_code='CS102',
+            title='Programming',
+            department=self.department,
+        )
+        Enrollment.objects.create(student=self.student, course=self.course, status='COMPLETED')
+        Enrollment.objects.create(student=self.student, course=active_course, status='ACTIVE')
+
+        exam = Exam.objects.create(
+            course=self.course,
+            title='Midterm',
+            start_time=timezone.now() - timedelta(days=1),
+            end_time=timezone.now(),
+        )
+        ExamAttempt.objects.create(
+            student=self.student,
+            exam=exam,
+            status='GRADED',
+            passed=True,
+            percentage=100,
+        )
+        assignment = Assignment.objects.create(
+            course=self.course,
+            title='Project',
+            due_date=timezone.now() + timedelta(days=1),
+            total_marks=100,
+        )
+        AssignmentSubmission.objects.create(
+            assignment=assignment,
+            student=self.student,
+            marks_obtained=90,
+        )
+
+        engine = GamificationEngine()
+        self.assertEqual(engine._calculate_total_points(self.student), 1160)
+        self.assertEqual(engine._calculate_total_points(self.student), 1160)
+        self.assertEqual(GamificationEvent.objects.filter(student=self.student).count(), 8)
+
+    def test_daily_login_rewards_are_unique_and_streak_uses_login_history(self):
+        engine = GamificationEngine()
+        yesterday = timezone.localdate() - timedelta(days=1)
+        GamificationEvent.objects.create(
+            student=self.student,
+            event_type='DAILY_LOGIN',
+            points=20,
+            source_key=f'daily-login:{self.student.id}:{yesterday.isoformat()}',
+            created_at=timezone.now() - timedelta(days=1),
+        )
+
+        self.assertTrue(engine.record_daily_login(self.student))
+        self.assertFalse(engine.record_daily_login(self.student))
+        self.assertEqual(engine._get_login_streak(self.student)['current_streak'], 2)
+
+    def test_leaderboard_respects_visibility_filters_and_masks_student_number(self):
+        visible_user = User.objects.create_user(
+            email='visible@example.test',
+            password='test-password',
+            full_name='Visible Learner',
+            role='STUDENT',
+        )
+        visible_student = StudentProfile.objects.create(
+            user=visible_user,
+            student_id='ST-234567',
+            department='Computer Science',
+            current_semester=2,
+            is_enrolled=True,
+        )
+        hidden_user = User.objects.create_user(
+            email='hidden@example.test',
+            password='test-password',
+            full_name='Hidden Learner',
+            role='STUDENT',
+        )
+        StudentProfile.objects.create(
+            user=hidden_user,
+            student_id='ST-765432',
+            department='Computer Science',
+            current_semester=2,
+            is_enrolled=True,
+            leaderboard_visible=False,
+        )
+        Enrollment.objects.create(
+            student=visible_student,
+            course=self.course,
+            status='ACTIVE',
+        )
+
+        leaderboard = GamificationEngine().get_leaderboard(
+            department='Computer Science',
+            semester='2',
+            search='ST-234567',
+        )
+
+        self.assertEqual(len(leaderboard), 1)
+        self.assertEqual(leaderboard[0]['name'], 'Visible Learner')
+        self.assertEqual(leaderboard[0]['student_number'], '••••4567')
+        self.assertNotIn('Hidden Learner', [entry['name'] for entry in leaderboard])
+
+    def test_exam_performance_trend_requires_enough_data_and_uses_recent_scores(self):
+        exam = Exam.objects.create(
+            course=self.course,
+            title='Final',
+            start_time=timezone.now() - timedelta(days=1),
+            end_time=timezone.now(),
+        )
+        for days_ago, score in enumerate([50, 55, 60, 65, 75][::-1]):
+            ExamAttempt.objects.create(
+                student=self.student,
+                exam=exam,
+                status='GRADED',
+                percentage=score,
+                start_time=timezone.now() - timedelta(days=days_ago),
+            )
+
+        summary = AILearningAssistant()._get_performance_summary(self.student)
+
+        self.assertEqual(summary['exam_count'], 5)
+        self.assertEqual(summary['trend'], 'improving')
+        self.assertGreater(summary['change_points'], 5)
+
+    def test_student_can_opt_out_of_leaderboard(self):
+        from accounts.views import StudentProfileView
+
+        request = self.factory.patch(
+            '/auth/profile/student/',
+            {'leaderboard_visible': False},
+            format='json',
+        )
+        force_authenticate(request, user=self.user)
+
+        response = StudentProfileView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.student.refresh_from_db()
+        self.assertFalse(self.student.leaderboard_visible)
+
+    def test_successful_student_login_records_daily_gamification_event(self):
+        from accounts.views import LoginView
+
+        request = self.factory.post(
+            '/auth/login/',
+            {'email': self.user.email, 'password': 'test-password'},
+            format='json',
+        )
+
+        response = LoginView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            GamificationEvent.objects.filter(
+                student=self.student,
+                event_type='DAILY_LOGIN',
+            ).count(),
+            1,
+        )
 
 
 class AdminUserManagementTests(TestCase):

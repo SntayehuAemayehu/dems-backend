@@ -5,11 +5,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.db.models import Q
 from django.utils import timezone
-from .models import ChatRoom, Message, UserStatus
+from datetime import timedelta
+from .models import ChatRoom, ChatRoomUserState, Message, UserStatus
 from .serializers import ChatRoomSerializer, MessageSerializer, UserStatusSerializer, ChatRoomCreateSerializer
 from accounts.models import User, StudentProfile, TeacherProfile
 from accounts.serializers import UserSerializer
-from notifications.utils import send_notification
 
 
 class ChatRoomListView(generics.ListCreateAPIView):
@@ -20,6 +20,9 @@ class ChatRoomListView(generics.ListCreateAPIView):
         return ChatRoom.objects.filter(
             participants=self.request.user,
             is_active=True
+        ).exclude(
+            user_states__user=self.request.user,
+            user_states__is_hidden=True,
         ).order_by('-updated_at')
     
     def get_serializer_context(self):
@@ -49,9 +52,33 @@ class ChatRoomDetailView(generics.RetrieveUpdateDestroyAPIView):
     
     def delete(self, request, *args, **kwargs):
         room = self.get_object()
-        room.is_active = False
-        room.save()
-        return Response({'message': 'Chat room archived'})
+        ChatRoomUserState.objects.update_or_create(
+            room=room,
+            user=request.user,
+            defaults={'cleared_at': timezone.now(), 'is_hidden': True},
+        )
+        return Response({'message': 'Chat removed from your conversation list'})
+
+
+class ClearChatHistoryView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, room_id):
+        try:
+            room = ChatRoom.objects.get(
+                id=room_id,
+                participants=request.user,
+                is_active=True,
+            )
+        except ChatRoom.DoesNotExist:
+            return Response({'error': 'Chat room not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        ChatRoomUserState.objects.update_or_create(
+            room=room,
+            user=request.user,
+            defaults={'cleared_at': timezone.now(), 'is_hidden': False},
+        )
+        return Response({'message': 'Chat history cleared for you'})
 
 # chat/views.py - REPLACE MessageListView
 
@@ -66,9 +93,18 @@ class MessageListView(generics.ListCreateAPIView):
             id=room_id, participants=self.request.user, is_active=True
         ).exists():
             return Message.objects.none()
-        return Message.objects.filter(
+        queryset = Message.objects.filter(
             room_id=room_id, is_deleted=False
         ).select_related('sender').order_by('-created_at')
+        room_state = ChatRoomUserState.objects.filter(
+            room_id=room_id,
+            user=self.request.user,
+        ).first()
+        if room_state and room_state.is_hidden:
+            return Message.objects.none()
+        if room_state and room_state.cleared_at:
+            queryset = queryset.filter(created_at__gt=room_state.cleared_at)
+        return queryset
 
     def create(self, request, *args, **kwargs):
         room_id = self.kwargs.get('room_id')
@@ -90,20 +126,12 @@ class MessageListView(generics.ListCreateAPIView):
             content=content,
             message_type=request.data.get('message_type', 'TEXT')
         )
+        ChatRoomUserState.objects.filter(
+            room=room,
+            user__in=room.participants.exclude(id=request.user.id),
+            is_hidden=True,
+        ).update(is_hidden=False)
         room.save()  # bumps updated_at
-
-        # Notify other participants
-        for participant in room.participants.exclude(id=request.user.id):
-            try:
-                send_notification(
-                    recipient_user=participant,
-                    title=f'💬 New message from {request.user.full_name}',
-                    message=content[:100],
-                    notification_type='CHAT_MESSAGE',
-                    link=f'/chat/{room_id}'
-                )
-            except Exception:
-                pass
 
         return Response(self.get_serializer(message).data, status=status.HTTP_201_CREATED)
 
@@ -131,19 +159,6 @@ class MessageDetailView(generics.RetrieveUpdateDestroyAPIView):
             return Response({'error': 'Not a participant'}, status=status.HTTP_403_FORBIDDEN)
 
         message.soft_delete(request.user)
-
-        # ✅ Notify other participants so they see the deletion live
-        for participant in message.room.participants.exclude(id=request.user.id):
-            try:
-                send_notification(
-                    recipient_user=participant,
-                    title='🗑️ Message deleted',
-                    message=f'{request.user.full_name} deleted a message.',
-                    notification_type='CHAT_MESSAGE',
-                    link=f'/chat/{message.room_id}'
-                )
-            except Exception:
-                pass
 
         return Response({'message': 'Message deleted', 'id': message.id})
 
@@ -177,10 +192,18 @@ class UserStatusView(APIView):
         return Response(UserStatusSerializer(status).data)
     
     def post(self, request):
-        status, _ = UserStatus.objects.get_or_create(user=request.user)
-        status.status = request.data.get('status', 'ONLINE')
-        status.save()
-        return Response(UserStatusSerializer(status).data)
+        next_status = request.data.get('status', 'ONLINE')
+        if next_status not in dict(UserStatus.STATUS_CHOICES):
+            return Response({'error': 'Invalid chat status'}, status=status.HTTP_400_BAD_REQUEST)
+
+        user_status, _ = UserStatus.objects.get_or_create(user=request.user)
+        user_status.status = next_status
+        if next_status != 'OFFLINE':
+            user_status.last_seen = timezone.now()
+        elif user_status.last_seen is not None:
+            user_status.last_seen = timezone.now()
+        user_status.save(update_fields=['status', 'last_seen'])
+        return Response(UserStatusSerializer(user_status).data)
 
 
 class AllUsersStatusView(APIView):
@@ -192,20 +215,23 @@ class AllUsersStatusView(APIView):
     def get(self, request):
         user = request.user
         
-        # ✅ Get ALL users except current user
-        all_users = User.objects.exclude(id=user.id).order_by('full_name')
+        all_users = list(User.objects.exclude(id=user.id).order_by('full_name'))
+        statuses_by_user = UserStatus.objects.filter(
+            user__in=all_users,
+        ).in_bulk(field_name='user_id')
         
         result = []
+        now = timezone.now()
+        presence_cutoff = now - timedelta(seconds=60)
         for u in all_users:
-            # Get or create user status
-            try:
-                status_obj = UserStatus.objects.get(user=u)
-                status = status_obj.status
-                last_seen = status_obj.last_seen
-            except UserStatus.DoesNotExist:
-                status_obj = UserStatus.objects.create(user=u, status='OFFLINE')
-                status = 'OFFLINE'
-                last_seen = None
+            status_obj = statuses_by_user.get(u.id)
+            last_seen = status_obj.last_seen if status_obj else None
+            is_recently_active = bool(last_seen and last_seen >= presence_cutoff)
+            status = (
+                status_obj.status
+                if status_obj and status_obj.status != 'OFFLINE' and is_recently_active
+                else 'OFFLINE'
+            )
             
             result.append({
                 'id': u.id,
@@ -216,6 +242,8 @@ class AllUsersStatusView(APIView):
                 'profile_picture': u.profile_picture.url if u.profile_picture else None,
                 'status': status,
                 'last_seen': last_seen,
+                'is_typing': bool(status_obj and status_obj.is_typing and is_recently_active),
+                'typing_room': status_obj.typing_room_id if status_obj and is_recently_active else None,
             })
         
         return Response(result)
@@ -279,9 +307,8 @@ class GetOrCreatePrivateRoomView(APIView):
                 created_by=request.user,
             )
             room.participants.add(request.user, other_user)
-            room.name = f"Chat: {request.user.full_name} & {other_user.full_name}"
-            room.save(update_fields=['name'])
 
+        ChatRoomUserState.objects.filter(room=room, user=request.user).update(is_hidden=False)
         return Response(
             ChatRoomSerializer(room, context={'request': request}).data,
             status=status.HTTP_200_OK

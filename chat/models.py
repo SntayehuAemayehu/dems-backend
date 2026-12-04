@@ -63,6 +63,16 @@ class ChatRoom(models.Model):
         super().save(*args, **kwargs)
 
 
+class ChatRoomUserState(models.Model):
+    room = models.ForeignKey(ChatRoom, on_delete=models.CASCADE, related_name='user_states')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='chat_room_states')
+    cleared_at = models.DateTimeField(null=True, blank=True)
+    is_hidden = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = ('room', 'user')
+
+
 class Message(models.Model):
     """
     Individual message in a chat room
@@ -141,7 +151,7 @@ class UserStatus(models.Model):
     
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='chat_status')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='OFFLINE')
-    last_seen = models.DateTimeField(auto_now=True)
+    last_seen = models.DateTimeField(null=True, blank=True)
     is_typing = models.BooleanField(default=False)
     typing_room = models.ForeignKey(ChatRoom, on_delete=models.SET_NULL, null=True, blank=True)
     
@@ -167,8 +177,3 @@ class UserStatus(models.Model):
         except cls.DoesNotExist:
             return None
     
-    def save(self, *args, **kwargs):
-        """Override save to update last_seen"""
-        if not kwargs.get('update_fields') or 'last_seen' in kwargs.get('update_fields', []):
-            self.last_seen = timezone.now()
-        super().save(*args, **kwargs)

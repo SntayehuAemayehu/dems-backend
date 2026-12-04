@@ -83,7 +83,9 @@ class NotificationConsumer(AsyncWebsocketConsumer):
     def get_unread_count(self):
         return Notification.objects.filter(
             recipient=self.user,
-            is_read=False
+            is_read=False,
+        ).exclude(
+            notification_type='CHAT_MESSAGE'
         ).count()
     
     @database_sync_to_async
@@ -103,5 +105,7 @@ class NotificationConsumer(AsyncWebsocketConsumer):
     def mark_all_notifications_read(self):
         return Notification.objects.filter(
             recipient=self.user,
-            is_read=False
+            is_read=False,
+        ).exclude(
+            notification_type='CHAT_MESSAGE'
         ).update(is_read=True)

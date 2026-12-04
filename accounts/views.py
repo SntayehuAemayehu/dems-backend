@@ -327,7 +327,7 @@ class LoginView(APIView):
         # ✅ LOGIN SUCCESSFUL - Reset attempts for THIS user
         cache.delete(cache_key)
         cache.delete(lock_key)
-        
+
         refresh = RefreshToken.for_user(user)
         
         # Check if student is payment locked
@@ -489,7 +489,10 @@ class StudentProfileView(generics.RetrieveUpdateAPIView):
         if not student:
             return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
         
-        allowed_fields = ['address', 'date_of_birth', 'gender', 'department', 'program']
+        allowed_fields = [
+            'address', 'date_of_birth', 'gender', 'department', 'program',
+            'leaderboard_visible',
+        ]
         data = {}
         for field in allowed_fields:
             if field in request.data and request.data[field] != '':
@@ -1928,6 +1931,13 @@ class LoginView(APIView):
         # ✅ LOGIN SUCCESSFUL - Reset attempts for THIS user
         cache.delete(cache_key)
         cache.delete(lock_key)
+
+        if user.role == 'STUDENT':
+            try:
+                from services.gamification import gamification_engine
+                gamification_engine.record_daily_login(user.student_profile)
+            except Exception:
+                logger.exception("Could not record student daily login for gamification")
         
         refresh = RefreshToken.for_user(user)
         
@@ -2009,7 +2019,10 @@ class StudentProfileView(generics.RetrieveUpdateAPIView):
         if not student:
             return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
         
-        allowed_fields = ['address', 'date_of_birth', 'gender', 'department', 'program']
+        allowed_fields = [
+            'address', 'date_of_birth', 'gender', 'department', 'program',
+            'leaderboard_visible',
+        ]
         data = {}
         for field in allowed_fields:
             if field in request.data and request.data[field] != '':

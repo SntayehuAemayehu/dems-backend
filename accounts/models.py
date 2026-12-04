@@ -93,6 +93,7 @@ class StudentProfile(AskMixin, models.Model):
     payment_status = models.CharField(max_length=20, default='PENDING', choices=PAYMENT_STATUS_CHOICES)
     documents_verified = models.BooleanField(default=False)
     is_enrolled = models.BooleanField(default=False)
+    leaderboard_visible = models.BooleanField(default=True)
     registration_type = models.CharField(max_length=10, choices=REGISTRATION_TYPE_CHOICES, default='FRESH')
     
     # Document fields

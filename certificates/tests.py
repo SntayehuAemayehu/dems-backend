@@ -122,6 +122,30 @@ class RegistrarCertificateIssueTests(TestCase):
         self.assertIn('certification_id', generated)
 
     @patch('certificates.views.certificate_service.generate_course_certificate')
+    def test_student_can_download_a_certificate_without_a_stored_pdf(self, generate_certificate):
+        generate_certificate.return_value = {'pdf': b'%PDF-1.4 regenerated certificate'}
+        certificate = Certificate.objects.create(
+            student=self.student,
+            enrollment=self.enrollment,
+            course=self.enrollment.course,
+            certification_id='CERT-MISSING-PDF-2026',
+            is_published=True,
+        )
+        self.client.force_authenticate(self.student_user)
+
+        response = self.client.get(
+            f'/api/certificates/{certificate.certification_id}/download/'
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(b''.join(response.streaming_content), b'%PDF-1.4 regenerated certificate')
+        generate_certificate.assert_called_once_with(
+            self.student,
+            self.enrollment,
+            certification_id=certificate.certification_id,
+        )
+
+    @patch('certificates.views.certificate_service.generate_course_certificate')
     def test_registrar_issues_certificate_and_it_becomes_visible(self, generate_certificate):
         generate_certificate.return_value = {
             'certification_id': 'CERT-ISSUED-2026',
