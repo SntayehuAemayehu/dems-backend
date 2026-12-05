@@ -1,21 +1,31 @@
 from datetime import timedelta
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.test import TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from accounts.models import User
+from accounts.models import StudentProfile, User
 from chat.models import ChatRoom, ChatRoomUserState, Message, UserStatus
 from chat.views import (
     AllUsersStatusView,
+    CallIceConfigView,
     ChatRoomDetailView,
     ChatRoomListView,
     ClearChatHistoryView,
+    GroupChatCreateView,
+    GroupParticipantsView,
     GetOrCreatePrivateRoomView,
+    LeaveGroupView,
     MessageListView,
+    PinMessageView,
     UserStatusView,
 )
 from notifications.models import Notification
+from courses.models import Assignment, Course, Enrollment
+from channels.testing import WebsocketCommunicator
+from rest_framework_simplejwt.tokens import AccessToken
+from dems_backend.asgi import application
 
 
 class ChatExperienceTests(TestCase):
@@ -165,7 +175,7 @@ class ChatExperienceTests(TestCase):
 
         response = MessageListView.as_view()(request, room_id=room.id)
 
-        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.status_code, 201, response.data)
         self.assertFalse(ChatRoomUserState.objects.get(room=room, user=self.recipient).is_hidden)
 
     def test_sending_a_chat_message_does_not_create_a_bell_notification(self):
@@ -182,3 +192,225 @@ class ChatExperienceTests(TestCase):
 
         self.assertEqual(response.status_code, 201)
         self.assertFalse(Notification.objects.filter(recipient=self.recipient).exists())
+
+    def test_student_can_create_assignment_group_with_course_teacher_included(self):
+        teacher = User.objects.create_user(
+            email='teacher@example.com',
+            password='test-password',
+            full_name='Course Teacher',
+            role='TEACHER',
+        )
+        course = Course.objects.create(course_code='BIO101', title='Biology', instructor=teacher)
+        sender_profile = StudentProfile.objects.create(user=self.sender)
+        recipient_profile = StudentProfile.objects.create(user=self.recipient)
+        Enrollment.objects.create(student=sender_profile, course=course, status='ACTIVE')
+        Enrollment.objects.create(student=recipient_profile, course=course, status='ACTIVE')
+        assignment = Assignment.objects.create(
+            course=course,
+            title='Group report',
+            due_date=timezone.now() + timedelta(days=7),
+            created_by=teacher,
+        )
+        request = self.factory.post(
+            '/chat/groups/',
+            {
+                'name': 'Biology team',
+                'participant_ids': [self.recipient.id],
+                'assignment_id': assignment.id,
+            },
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = GroupChatCreateView.as_view()(request)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        room = ChatRoom.objects.get(id=response.data['id'])
+        self.assertEqual(room.assignment, assignment)
+        self.assertSetEqual(
+            set(room.participants.values_list('id', flat=True)),
+            {self.sender.id, self.recipient.id, teacher.id},
+        )
+
+    def test_assignment_group_rejects_student_outside_course(self):
+        teacher = User.objects.create_user(
+            email='teacher@example.com',
+            password='test-password',
+            full_name='Course Teacher',
+            role='TEACHER',
+        )
+        course = Course.objects.create(course_code='BIO101', title='Biology', instructor=teacher)
+        sender_profile = StudentProfile.objects.create(user=self.sender)
+        Enrollment.objects.create(student=sender_profile, course=course, status='ACTIVE')
+        assignment = Assignment.objects.create(
+            course=course,
+            title='Group report',
+            due_date=timezone.now() + timedelta(days=7),
+            created_by=teacher,
+        )
+        request = self.factory.post(
+            '/chat/groups/',
+            {
+                'name': 'Invalid team',
+                'participant_ids': [self.recipient.id],
+                'assignment_id': assignment.id,
+            },
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = GroupChatCreateView.as_view()(request)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(ChatRoom.objects.exists())
+
+    def test_group_members_can_pin_and_unpin_messages(self):
+        room = ChatRoom.objects.create(room_type='GROUP', name='Study group', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        message = Message.objects.create(room=room, sender=self.recipient, content='Important detail')
+        request = self.factory.post(f'/chat/messages/{message.id}/pin/')
+        force_authenticate(request, user=self.sender)
+
+        response = PinMessageView.as_view()(request, pk=message.id)
+
+        self.assertEqual(response.status_code, 200)
+        message.refresh_from_db()
+        self.assertTrue(message.is_pinned)
+
+        unpin_request = self.factory.delete(f'/chat/messages/{message.id}/pin/')
+        force_authenticate(unpin_request, user=self.sender)
+        unpin_response = PinMessageView.as_view()(unpin_request, pk=message.id)
+        self.assertEqual(unpin_response.status_code, 200)
+        message.refresh_from_db()
+        self.assertFalse(message.is_pinned)
+
+    def test_group_creator_can_manage_members_and_non_creator_cannot(self):
+        room = ChatRoom.objects.create(room_type='GROUP', name='Study group', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        new_member = User.objects.create_user(
+            email='new-member@example.com',
+            password='test-password',
+            full_name='New Member',
+        )
+        add_request = self.factory.post(
+            f'/chat/rooms/{room.id}/participants/',
+            {'user_id': new_member.id},
+            format='json',
+        )
+        force_authenticate(add_request, user=self.sender)
+
+        add_response = GroupParticipantsView.as_view()(add_request, room_id=room.id)
+
+        self.assertEqual(add_response.status_code, 200)
+        self.assertTrue(room.participants.filter(id=new_member.id).exists())
+
+        unauthorized_request = self.factory.post(
+            f'/chat/rooms/{room.id}/participants/',
+            {'user_id': new_member.id},
+            format='json',
+        )
+        force_authenticate(unauthorized_request, user=self.recipient)
+        unauthorized_response = GroupParticipantsView.as_view()(unauthorized_request, room_id=room.id)
+        self.assertEqual(unauthorized_response.status_code, 403)
+
+    def test_group_creator_leaving_transfers_ownership_to_another_member(self):
+        room = ChatRoom.objects.create(room_type='GROUP', name='Study group', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        request = self.factory.post(f'/chat/rooms/{room.id}/leave/')
+        force_authenticate(request, user=self.sender)
+
+        response = LeaveGroupView.as_view()(request, room_id=room.id)
+
+        self.assertEqual(response.status_code, 200)
+        room.refresh_from_db()
+        self.assertEqual(room.created_by, self.recipient)
+        self.assertFalse(room.participants.filter(id=self.sender.id).exists())
+
+    def test_generic_room_endpoint_cannot_create_unvalidated_groups(self):
+        request = self.factory.post(
+            '/chat/rooms/',
+            {'name': 'Unvalidated group', 'room_type': 'GROUP', 'participants': [self.recipient.id]},
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = ChatRoomListView.as_view()(request)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(ChatRoom.objects.exists())
+
+    @override_settings(
+        TURN_SERVER_URL='turns:turn.example.test:5349',
+        TURN_SHARED_SECRET='test-shared-secret',
+        TURN_CREDENTIAL_TTL=3600,
+    )
+    def test_call_config_returns_short_lived_turn_credentials(self):
+        request = self.factory.get('/chat/call-config/')
+        force_authenticate(request, user=self.sender)
+
+        response = CallIceConfigView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['turn_configured'])
+        turn_server = response.data['ice_servers'][1]
+        self.assertEqual(turn_server['urls'], ['turns:turn.example.test:5349'])
+        self.assertIn(f':{self.sender.id}', turn_server['username'])
+        self.assertTrue(turn_server['credential'])
+
+
+class ChatCallConsumerTests(TransactionTestCase):
+    def setUp(self):
+        self.sender = User.objects.create_user(
+            email='call-sender@example.com',
+            password='test-password',
+            full_name='Call Sender',
+        )
+        self.recipient = User.objects.create_user(
+            email='call-recipient@example.com',
+            password='test-password',
+            full_name='Call Recipient',
+        )
+        self.outsider = User.objects.create_user(
+            email='call-outsider@example.com',
+            password='test-password',
+            full_name='Call Outsider',
+        )
+        self.room = ChatRoom.objects.create(
+            room_type='GROUP',
+            name='Call test group',
+            created_by=self.sender,
+        )
+        self.room.participants.add(self.sender, self.recipient)
+
+    async def test_only_group_members_receive_or_send_call_signals(self):
+        communicators = []
+        try:
+            for user in (self.sender, self.recipient, self.outsider):
+                token = AccessToken.for_user(user)
+                communicator = WebsocketCommunicator(
+                    application,
+                    f'/ws/chat/calls/?token={token}',
+                )
+                connected, _ = await communicator.connect()
+                self.assertTrue(connected)
+                communicators.append(communicator)
+
+            await communicators[0].send_json_to({
+                'action': 'call_start',
+                'room_id': self.room.id,
+                'call_type': 'audio',
+            })
+            received = await communicators[1].receive_json_from()
+            self.assertEqual(received['action'], 'call_start')
+            self.assertEqual(received['room_id'], self.room.id)
+
+            await communicators[2].send_json_to({
+                'action': 'call_start',
+                'room_id': self.room.id,
+                'call_type': 'audio',
+            })
+            denied = await communicators[2].receive_json_from()
+            self.assertIn('error', denied)
+        finally:
+            for communicator in communicators:
+                await communicator.disconnect()

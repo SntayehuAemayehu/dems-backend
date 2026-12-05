@@ -102,6 +102,9 @@ DATABASES = {
 # CHANNEL LAYERS (Redis on Render, In-Memory Locally)
 # ================================================================
 REDIS_URL = os.environ.get("REDIS_URL")
+TURN_SERVER_URL = config('TURN_SERVER_URL', default='').strip()
+TURN_SHARED_SECRET = config('TURN_SHARED_SECRET', default='').strip()
+TURN_CREDENTIAL_TTL = config('TURN_CREDENTIAL_TTL', default=3600, cast=int)
 
 if REDIS_URL:
     # Live Development / Production (Render + Upstash)

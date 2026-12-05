@@ -37,10 +37,14 @@ class MessageSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'room', 'sender', 'sender_name', 'sender_email', 'sender_role',
             'sender_profile_picture', 'message_type', 'content', 'file',
-            'attachments', 'is_read', 'is_deleted', 'read_at', 'created_at',
+            'attachments', 'is_read', 'is_pinned', 'is_deleted', 'read_at', 'created_at',
             'updated_at', 'time_ago'
         ]
-        read_only_fields = ['created_at', 'updated_at']
+        read_only_fields = [
+            'room', 'sender', 'message_type', 'file', 'attachments',
+            'is_read', 'is_pinned', 'is_deleted', 'read_at',
+            'created_at', 'updated_at',
+        ]
     
     def get_time_ago(self, obj):
         from django.utils import timezone
@@ -60,6 +64,8 @@ class ChatRoomSerializer(serializers.ModelSerializer):
     last_message = serializers.SerializerMethodField()
     unread_count = serializers.SerializerMethodField()
     created_by_name = serializers.CharField(source='created_by.full_name', read_only=True)
+    assignment_title = serializers.CharField(source='assignment.title', read_only=True)
+    can_manage = serializers.SerializerMethodField()
     
     class Meta:
         model = ChatRoom
@@ -67,9 +73,12 @@ class ChatRoomSerializer(serializers.ModelSerializer):
             'id', 'name', 'room_type', 'participants', 'participants_info',
             'created_by', 'created_by_name', 'created_at', 'updated_at',
             'is_active', 'course_id', 'department_id', 'last_message',
-            'unread_count'
+            'unread_count', 'assignment', 'assignment_title', 'can_manage',
         ]
-        read_only_fields = ['created_at', 'updated_at']
+        read_only_fields = [
+            'created_at', 'updated_at', 'room_type', 'participants',
+            'created_by', 'assignment', 'course_id', 'department_id',
+        ]
     
     def get_participants_info(self, obj):
         from accounts.serializers import UserSerializer
@@ -96,11 +105,36 @@ class ChatRoomSerializer(serializers.ModelSerializer):
             return queryset.count()
         return 0
 
+    def get_can_manage(self, obj):
+        request = self.context.get('request')
+        return bool(
+            request
+            and request.user.is_authenticated
+            and (
+                obj.created_by_id == request.user.id
+                or (
+                    obj.assignment_id
+                    and obj.assignment.course.instructor_id == request.user.id
+                )
+            )
+        )
+
 
 class ChatRoomCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = ChatRoom
         fields = ['name', 'room_type', 'participants', 'course_id', 'department_id']
+
+    def validate(self, attrs):
+        if attrs.get('room_type', 'PRIVATE') != 'PRIVATE':
+            raise serializers.ValidationError(
+                {'room_type': 'Create group conversations through the group endpoint.'}
+            )
+        if len(attrs.get('participants', [])) != 1:
+            raise serializers.ValidationError(
+                {'participants': 'A private conversation must have exactly one other participant.'}
+            )
+        return attrs
     
     def create(self, validated_data):
         participants = validated_data.pop('participants', [])

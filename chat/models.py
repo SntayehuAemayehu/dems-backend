@@ -27,6 +27,13 @@ class ChatRoom(models.Model):
     # For course/department specific rooms
     course_id = models.IntegerField(null=True, blank=True)
     department_id = models.IntegerField(null=True, blank=True)
+    assignment = models.ForeignKey(
+        'courses.Assignment',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='chat_groups',
+    )
     
     class Meta:
         ordering = ['-updated_at']
@@ -91,6 +98,7 @@ class Message(models.Model):
     content = models.TextField()
     file = models.FileField(upload_to='chat_files/', null=True, blank=True)
     is_read = models.BooleanField(default=False)
+    is_pinned = models.BooleanField(default=False)
     is_deleted = models.BooleanField(default=False)
     deleted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='deleted_messages')
     read_at = models.DateTimeField(null=True, blank=True)

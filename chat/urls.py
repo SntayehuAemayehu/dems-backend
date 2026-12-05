@@ -7,10 +7,16 @@ urlpatterns = [
     # Chat Rooms
     path('rooms/', views.ChatRoomListView.as_view(), name='chat-rooms'),
     path('rooms/<int:pk>/', views.ChatRoomDetailView.as_view(), name='chat-room-detail'),
+    path('groups/', views.GroupChatCreateView.as_view(), name='chat-groups'),
+    path('groups/assignment-options/', views.AssignmentGroupOptionsView.as_view(), name='chat-group-assignment-options'),
+    path('call-config/', views.CallIceConfigView.as_view(), name='chat-call-config'),
+    path('rooms/<int:room_id>/participants/', views.GroupParticipantsView.as_view(), name='chat-group-participants'),
+    path('rooms/<int:room_id>/leave/', views.LeaveGroupView.as_view(), name='chat-group-leave'),
     
     # Messages
     path('rooms/<int:room_id>/messages/', views.MessageListView.as_view(), name='chat-messages'),
     path('messages/<int:pk>/', views.MessageDetailView.as_view(), name='message-detail'),
+    path('messages/<int:pk>/pin/', views.PinMessageView.as_view(), name='message-pin'),
     
     # Mark messages as read
     path('rooms/<int:room_id>/read/', views.MarkMessagesReadView.as_view(), name='mark-read'),
