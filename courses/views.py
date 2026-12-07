@@ -131,6 +131,8 @@ class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
         
         # ✅ Add assignments for this course
         assignments = Assignment.objects.filter(course=instance).order_by('due_date')
+        if request.user.role == 'STUDENT':
+            assignments = assignments.filter(is_visible=True)
         assignment_serializer = AssignmentSerializer(assignments, many=True)
         
         # ✅ If student, add submission status
@@ -669,33 +671,65 @@ class StartLiveClassView(APIView):
     def post(self, request, course_id):
         if request.user.role != 'TEACHER':
             return Response({'error': 'Only teachers can start live classes'}, status=status.HTTP_403_FORBIDDEN)
-        
-        try:
-            course = Course.objects.get(id=course_id)
-        except Course.DoesNotExist:
-            return Response({'error': 'Course not found'}, status=status.HTTP_404_NOT_FOUND)
-        
-        if course.instructor != request.user:
-            return Response({'error': 'You do not own this course'}, status=status.HTTP_403_FORBIDDEN)
-        
-        # ✅ TURN THE CLASS LIVE IN THE DATABASE
-        course.is_live = True
-        course.save()
-        
-        enrollments = Enrollment.objects.filter(course=course, status='ACTIVE')
-        for enrollment in enrollments:
-            send_notification(
-                recipient_user=enrollment.student.user,
-                title='🎥 Live Class Started',
-                message=f'The live class for {course.title} has started! Join now.',
-                notification_type='LIVE_CLASS_STARTED',
-                link=f'/live-class/{course.id}'
-            )
-        
+
+        with transaction.atomic():
+            try:
+                course = Course.objects.select_for_update().get(id=course_id)
+            except Course.DoesNotExist:
+                return Response({'error': 'Course not found'}, status=status.HTTP_404_NOT_FOUND)
+
+            if course.instructor != request.user:
+                return Response({'error': 'You do not own this course'}, status=status.HTTP_403_FORBIDDEN)
+
+            started = not course.is_live
+            if started:
+                course.is_live = True
+                course.save(update_fields=['is_live'])
+
+                enrollments = Enrollment.objects.filter(
+                    course=course,
+                    status='ACTIVE',
+                ).select_related('student__user')
+                for enrollment in enrollments:
+                    send_notification(
+                        recipient_user=enrollment.student.user,
+                        title='Live Class Started',
+                        message=f'The live class for {course.title} has started! Join now.',
+                        notification_type='LIVE_CLASS_STARTED',
+                        link=f'/live-class/{course.id}'
+                    )
+
         return Response({
-            'message': 'Live class started successfully',
+            'message': 'Live class started successfully' if started else 'Live class is already active',
             'course_id': course.id,
             'is_live': course.is_live
+        }, status=status.HTTP_200_OK)
+
+
+class EndLiveClassView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, course_id):
+        if request.user.role != 'TEACHER':
+            return Response({'error': 'Only teachers can end live classes'}, status=status.HTTP_403_FORBIDDEN)
+
+        with transaction.atomic():
+            try:
+                course = Course.objects.select_for_update().get(id=course_id)
+            except Course.DoesNotExist:
+                return Response({'error': 'Course not found'}, status=status.HTTP_404_NOT_FOUND)
+
+            if course.instructor != request.user:
+                return Response({'error': 'You do not own this course'}, status=status.HTTP_403_FORBIDDEN)
+
+            if course.is_live:
+                course.is_live = False
+                course.save(update_fields=['is_live'])
+
+        return Response({
+            'message': 'Live class ended successfully',
+            'course_id': course.id,
+            'is_live': course.is_live,
         }, status=status.HTTP_200_OK)
 
 
@@ -717,7 +751,7 @@ class AssignmentListView(generics.ListCreateAPIView):
                     course_id=course_id,
                     status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
                 ).exists():
-                    return Assignment.objects.filter(course_id=course_id)
+                    return Assignment.objects.filter(course_id=course_id, is_visible=True)
                 return Assignment.objects.none()
             except StudentProfile.DoesNotExist:
                 return Assignment.objects.none()
@@ -740,6 +774,7 @@ class AssignmentListView(generics.ListCreateAPIView):
         data = request.data.copy()
         data['course'] = course.id
         data['created_by'] = request.user.id
+        data.setdefault('is_visible', True)
         
         if 'video_attachment' in request.FILES:
             video_file = request.FILES['video_attachment']
@@ -783,6 +818,52 @@ class AssignmentDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Assignment.objects.all()
     serializer_class = AssignmentSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        queryset = Assignment.objects.all()
+        if self.request.user.role == 'STUDENT':
+            try:
+                student = StudentProfile.objects.get(user=self.request.user)
+            except StudentProfile.DoesNotExist:
+                return Assignment.objects.none()
+            return queryset.filter(
+                is_visible=True,
+                course__enrollments__student=student,
+                course__enrollments__status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
+            ).distinct()
+        return queryset
+
+    def patch(self, request, *args, **kwargs):
+        assignment = self.get_object()
+        if request.user.role not in ('ADMIN', 'TEACHER') or (
+            request.user.role == 'TEACHER'
+            and assignment.course.instructor_id != request.user.id
+        ):
+            return Response(
+                {'error': 'Only the course teacher can change assignment visibility'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        is_visible = request.data.get('is_visible')
+        if not isinstance(is_visible, bool):
+            return Response(
+                {'error': 'is_visible must be a boolean'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        assignment.is_visible = is_visible
+        assignment.save(update_fields=['is_visible'])
+        return Response(AssignmentSerializer(assignment, context={'request': request}).data)
+
+    def update(self, request, *args, **kwargs):
+        assignment = self.get_object()
+        if request.user.role not in ('ADMIN', 'TEACHER') or (
+            request.user.role == 'TEACHER'
+            and assignment.course.instructor_id != request.user.id
+        ):
+            return Response(
+                {'error': 'Only the course teacher can update this assignment'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().update(request, *args, **kwargs)
     
     def destroy(self, request, *args, **kwargs):
         assignment = self.get_object()
@@ -807,7 +888,12 @@ class AssignmentSubmissionView(generics.ListCreateAPIView):
         if user.role == 'STUDENT':
             try:
                 student = StudentProfile.objects.get(user=user)
-                queryset = queryset.filter(student=student)
+                queryset = queryset.filter(
+                    student=student,
+                    assignment__is_visible=True,
+                    assignment__course__enrollments__student=student,
+                    assignment__course__enrollments__status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
+                ).distinct()
             except StudentProfile.DoesNotExist:
                 return AssignmentSubmission.objects.none()
         
@@ -823,6 +909,9 @@ class AssignmentSubmissionView(generics.ListCreateAPIView):
         
         if request.user.role != 'STUDENT':
             return Response({'error': 'Only students can submit assignments'}, status=status.HTTP_403_FORBIDDEN)
+
+        if not assignment.is_visible:
+            return Response({'error': 'Assignment not found'}, status=status.HTTP_404_NOT_FOUND)
         
         if timezone.now() > assignment.due_date:
             return Response({'error': 'Assignment submission deadline has passed'}, 
@@ -998,7 +1087,8 @@ class StudentCourseAssignmentsView(generics.ListAPIView):
                 status__in=COURSE_ACCESS_ENROLLMENT_STATUSES
             ).exists():
                 return Assignment.objects.filter(
-                    course_id=course_id
+                    course_id=course_id,
+                    is_visible=True,
                 ).order_by('due_date')
             return Assignment.objects.none()
         except StudentProfile.DoesNotExist:
@@ -1050,6 +1140,9 @@ class StudentAssignmentSubmissionView(generics.CreateAPIView):
         try:
             assignment = Assignment.objects.get(id=assignment_id)
         except Assignment.DoesNotExist:
+            return Response({'error': 'Assignment not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not assignment.is_visible:
             return Response({'error': 'Assignment not found'}, status=status.HTTP_404_NOT_FOUND)
         
         try:

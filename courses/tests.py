@@ -18,6 +18,7 @@ from courses.models import (
 )
 from exams.models import Exam, ExamAttempt
 from dems_backend.storages import SmartCloudinaryStorage
+from notifications.models import Notification
 
 
 class SmartCloudinaryStorageTests(SimpleTestCase):
@@ -211,6 +212,107 @@ class StudentCourseContentTests(TestCase):
         )
         self.assertEqual(visible.status_code, 200)
         self.assertTrue(visible.data['is_visible'])
+
+    def test_hidden_assignments_are_not_exposed_or_submittable_by_students(self):
+        self.assignment.is_visible = False
+        self.assignment.save(update_fields=['is_visible'])
+
+        course_assignments = self.client.get(
+            f'/api/courses/student/{self.course.id}/assignments/'
+        )
+        general_assignments = self.client.get(
+            f'/api/courses/{self.course.id}/assignments/'
+        )
+        course_detail = self.client.get(f'/api/courses/{self.course.id}/')
+        assignment_detail = self.client.get(
+            f'/api/courses/assignments/{self.assignment.id}/'
+        )
+        submission = self.client.post(
+            f'/api/courses/student/assignments/{self.assignment.id}/submit/',
+            {'submission_text': 'Attempt to submit a hidden assignment'},
+            format='json',
+        )
+
+        self.assertEqual(course_assignments.status_code, 200)
+        self.assertEqual(course_assignments.data, [])
+        self.assertEqual(general_assignments.status_code, 200)
+        self.assertEqual(general_assignments.data.get('results', general_assignments.data), [])
+        self.assertEqual(course_detail.data['assignments'], [])
+        self.assertEqual(assignment_detail.status_code, 404)
+        self.assertEqual(submission.status_code, 404)
+
+    @patch('courses.views.send_notification')
+    def test_course_teacher_can_create_assignment(self, send_notification):
+        teacher = User.objects.create_user(
+            email='assignment-create-teacher@example.com',
+            password='test-password',
+            full_name='Assignment Creation Teacher',
+            role='TEACHER',
+        )
+        self.course.instructor = teacher
+        self.course.save(update_fields=['instructor'])
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(user=teacher)
+
+        response = teacher_client.post(
+            f'/api/courses/{self.course.id}/assignments/',
+            {
+                'title': 'New assignment',
+                'description': 'Assignment creation regression test',
+                'due_date': (timezone.now() + timezone.timedelta(days=1)).isoformat(),
+                'total_marks': '100',
+            },
+            format='multipart',
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['title'], 'New assignment')
+        self.assertTrue(response.data['is_visible'], response.data)
+        send_notification.assert_called_once()
+
+    def test_course_teacher_can_hide_and_unhide_assignments(self):
+        teacher = User.objects.create_user(
+            email='assignment-visibility-teacher@example.com',
+            password='test-password',
+            full_name='Assignment Visibility Teacher',
+            role='TEACHER',
+        )
+        self.course.instructor = teacher
+        self.course.save(update_fields=['instructor'])
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(user=teacher)
+        assignment_url = f'/api/courses/assignments/{self.assignment.id}/'
+
+        hidden = teacher_client.patch(
+            assignment_url,
+            {'is_visible': False},
+            format='json',
+        )
+
+        self.assertEqual(hidden.status_code, 200)
+        self.assertFalse(hidden.data['is_visible'])
+        self.assertEqual(
+            self.client.get(f'/api/courses/student/{self.course.id}/assignments/').data,
+            [],
+        )
+
+        visible = teacher_client.patch(
+            assignment_url,
+            {'is_visible': True},
+            format='json',
+        )
+
+        self.assertEqual(visible.status_code, 200)
+        self.assertTrue(visible.data['is_visible'])
+        self.assertIn(
+            self.assignment.id,
+            [
+                assignment['id']
+                for assignment in self.client.get(
+                    f'/api/courses/student/{self.course.id}/assignments/'
+                ).data
+            ],
+        )
 
     def test_enrollment_request_activates_existing_pending_enrollment(self):
         self.student.department = self.department.name
@@ -600,6 +702,7 @@ class CourseAIChatTests(TestCase):
         self.assertEqual(conversation.status_code, 200)
         self.assertEqual(len(conversation.data['messages']), 2)
 
+
     @override_settings(GEMINI_API_KEY='test-gemini-key')
     @patch('courses.views.requests.post')
     def test_course_ai_chat_continues_saved_conversation(self, post):
@@ -717,3 +820,66 @@ class CourseAIChatTests(TestCase):
 
         self.assertEqual(result.status_code, 503)
         self.assertIn('GEMINI_API_KEY', result.data['error'])
+
+
+class LiveClassNotificationTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.teacher = User.objects.create_user(
+            email='live-class-teacher@example.com',
+            password='test-password',
+            full_name='Live Class Teacher',
+            role='TEACHER',
+        )
+        self.student_user = User.objects.create_user(
+            email='live-class-student@example.com',
+            password='test-password',
+            full_name='Live Class Student',
+            role='STUDENT',
+        )
+        self.student = StudentProfile.objects.create(
+            user=self.student_user,
+            department='Computer Science',
+        )
+        self.course = Course.objects.create(
+            course_code='LIVE101',
+            title='Live Class Course',
+            instructor=self.teacher,
+        )
+        Enrollment.objects.create(
+            student=self.student,
+            course=self.course,
+            status='ACTIVE',
+        )
+        self.client.force_authenticate(user=self.teacher)
+
+    def test_start_notification_is_sent_once_per_live_session(self):
+        start_url = f'/api/courses/{self.course.id}/start-live/'
+
+        first_response = self.client.post(start_url)
+        repeated_response = self.client.post(start_url)
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(repeated_response.status_code, 200)
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=self.student_user,
+                notification_type='LIVE_CLASS_STARTED',
+            ).count(),
+            1,
+        )
+
+        end_response = self.client.post(f'/api/courses/{self.course.id}/end-live/')
+        restarted_response = self.client.post(start_url)
+
+        self.assertEqual(end_response.status_code, 200)
+        self.assertEqual(restarted_response.status_code, 200)
+        self.assertEqual(
+            Notification.objects.filter(
+                recipient=self.student_user,
+                notification_type='LIVE_CLASS_STARTED',
+            ).count(),
+            2,
+        )
+        self.course.refresh_from_db()
+        self.assertTrue(self.course.is_live)

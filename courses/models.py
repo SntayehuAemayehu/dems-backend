@@ -413,6 +413,7 @@ class Assignment(models.Model):
     video_attachment = models.FileField(upload_to='assignments/videos/', null=True, blank=True)
     video_duration = models.IntegerField(blank=True, null=True)
     link_url = models.URLField(blank=True, null=True)
+    is_visible = models.BooleanField(default=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

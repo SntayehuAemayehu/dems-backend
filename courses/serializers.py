@@ -119,7 +119,11 @@ class CourseSerializer(serializers.ModelSerializer):
         return False
 
     def get_assignments_count(self, obj):
-        return obj.assignments.count()
+        assignments = obj.assignments.all()
+        request = self.context.get('request')
+        if request and getattr(request.user, 'role', None) == 'STUDENT':
+            assignments = assignments.filter(is_visible=True)
+        return assignments.count()
 
     def get_materials(self, obj):
         materials = obj.materials.all()
@@ -167,7 +171,7 @@ class AssignmentSerializer(serializers.ModelSerializer):
             'assignment_type', 'due_date', 'total_marks',
             'attachment', 'video_attachment', 'video_duration', 'link_url',
             'has_video', 'video_url', 'created_by', 'created_by_name', 
-            'created_at', 'updated_at', 'submission_count'
+            'created_at', 'updated_at', 'submission_count', 'is_visible'
         ]
         read_only_fields = ['created_at', 'updated_at']
     

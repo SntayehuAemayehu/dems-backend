@@ -9,6 +9,7 @@ from accounts.models import StudentProfile, User
 from chat.models import ChatRoom, ChatRoomUserState, Message, UserStatus
 from chat.views import (
     AllUsersStatusView,
+    BulkDeleteChatRoomsView,
     CallIceConfigView,
     ChatRoomDetailView,
     ChatRoomListView,
@@ -136,6 +137,49 @@ class ChatExperienceTests(TestCase):
         self.assertEqual(len(own_messages), 0)
         self.assertEqual(len(other_messages), 1)
 
+    def test_clearing_history_for_everyone_deletes_private_chat_messages_for_both_users(self):
+        room = ChatRoom.objects.create(room_type='PRIVATE', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        message = Message.objects.create(room=room, sender=self.sender, content='Shared history')
+        request = self.factory.post(
+            f'/chat/rooms/{room.id}/clear/',
+            {'for_everyone': True},
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = ClearChatHistoryView.as_view()(request, room_id=room.id)
+
+        self.assertEqual(response.status_code, 200)
+        message.refresh_from_db()
+        self.assertTrue(message.is_deleted)
+        for participant in (self.sender, self.recipient):
+            messages_request = self.factory.get(
+                f'/chat/rooms/{room.id}/messages/?known_message_ids={message.id}'
+            )
+            force_authenticate(messages_request, user=participant)
+            messages_response = MessageListView.as_view()(messages_request, room_id=room.id)
+            messages = messages_response.data.get('results', messages_response.data)
+            self.assertEqual(len(messages), 0)
+            self.assertEqual(messages_response.data['deleted_message_ids'], [message.id])
+        self.assertTrue(room.is_active)
+
+    def test_clearing_group_history_for_everyone_is_rejected(self):
+        room = ChatRoom.objects.create(room_type='GROUP', name='Study group', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        Message.objects.create(room=room, sender=self.sender, content='Group history')
+        request = self.factory.post(
+            f'/chat/rooms/{room.id}/clear/',
+            {'for_everyone': True},
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = ClearChatHistoryView.as_view()(request, room_id=room.id)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Message.objects.get(room=room).is_deleted)
+
     def test_deleting_chat_hides_it_only_for_the_requesting_user(self):
         room = ChatRoom.objects.create(room_type='PRIVATE', created_by=self.sender)
         room.participants.add(self.sender, self.recipient)
@@ -161,6 +205,58 @@ class ChatExperienceTests(TestCase):
         recipient_results = recipient_rooms.data.get('results', recipient_rooms.data)
         self.assertEqual(len(sender_results), 0)
         self.assertEqual([item['id'] for item in recipient_results], [room.id])
+
+    def test_deleting_private_chat_for_everyone_deactivates_room_and_removes_messages(self):
+        room = ChatRoom.objects.create(room_type='PRIVATE', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        message = Message.objects.create(room=room, sender=self.sender, content='Private history')
+        request = self.factory.delete(
+            f'/chat/rooms/{room.id}/',
+            {'for_everyone': True},
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = ChatRoomDetailView.as_view()(request, pk=room.id)
+
+        self.assertEqual(response.status_code, 200)
+        room.refresh_from_db()
+        message.refresh_from_db()
+        self.assertFalse(room.is_active)
+        self.assertTrue(message.is_deleted)
+        self.assertFalse(ChatRoom.objects.filter(
+            id=room.id,
+            participants=self.sender,
+            is_active=True,
+        ).exists())
+        self.assertFalse(ChatRoom.objects.filter(
+            id=room.id,
+            participants=self.recipient,
+            is_active=True,
+        ).exists())
+        messages_request = self.factory.get(
+            f'/chat/rooms/{room.id}/messages/?known_message_ids={message.id}'
+        )
+        force_authenticate(messages_request, user=self.recipient)
+        messages_response = MessageListView.as_view()(messages_request, room_id=room.id)
+        self.assertTrue(messages_response.data['room_deleted'])
+        self.assertEqual(messages_response.data['deleted_message_ids'], [message.id])
+
+    def test_deleting_group_chat_for_everyone_is_rejected(self):
+        room = ChatRoom.objects.create(room_type='GROUP', name='Study group', created_by=self.sender)
+        room.participants.add(self.sender, self.recipient)
+        request = self.factory.delete(
+            f'/chat/rooms/{room.id}/',
+            {'for_everyone': True},
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = ChatRoomDetailView.as_view()(request, pk=room.id)
+
+        self.assertEqual(response.status_code, 400)
+        room.refresh_from_db()
+        self.assertTrue(room.is_active)
 
     def test_incoming_message_restores_a_deleted_chat_for_the_recipient(self):
         room = ChatRoom.objects.create(room_type='PRIVATE', created_by=self.sender)
@@ -339,6 +435,39 @@ class ChatExperienceTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(ChatRoom.objects.exists())
 
+    def test_bulk_delete_hides_selected_rooms_only_for_the_requesting_user(self):
+        first_room = ChatRoom.objects.create(room_type='PRIVATE', created_by=self.sender)
+        first_room.participants.add(self.sender, self.recipient)
+        second_room = ChatRoom.objects.create(room_type='GROUP', created_by=self.sender)
+        second_room.participants.add(self.sender, self.recipient)
+
+        request = self.factory.post(
+            '/chat/rooms/bulk-delete/',
+            {'room_ids': [first_room.id, second_room.id]},
+            format='json',
+        )
+        force_authenticate(request, user=self.sender)
+
+        response = BulkDeleteChatRoomsView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['deleted_count'], 2)
+        self.assertEqual(
+            ChatRoomUserState.objects.filter(
+                user=self.sender,
+                room__in=[first_room, second_room],
+                is_hidden=True,
+            ).count(),
+            2,
+        )
+        self.assertFalse(
+            ChatRoomUserState.objects.filter(
+                user=self.recipient,
+                room__in=[first_room, second_room],
+                is_hidden=True,
+            ).exists()
+        )
+
     @override_settings(
         TURN_SERVER_URL='turns:turn.example.test:5349',
         TURN_SHARED_SECRET='test-shared-secret',
@@ -381,6 +510,12 @@ class ChatCallConsumerTests(TransactionTestCase):
             created_by=self.sender,
         )
         self.room.participants.add(self.sender, self.recipient)
+        self.private_room = ChatRoom.objects.create(
+            room_type='PRIVATE',
+            name='Call test private chat',
+            created_by=self.sender,
+        )
+        self.private_room.participants.add(self.sender, self.recipient)
 
     async def test_only_group_members_receive_or_send_call_signals(self):
         communicators = []
@@ -411,6 +546,33 @@ class ChatCallConsumerTests(TransactionTestCase):
             })
             denied = await communicators[2].receive_json_from()
             self.assertIn('error', denied)
+        finally:
+            for communicator in communicators:
+                await communicator.disconnect()
+
+    async def test_private_chat_members_can_send_call_signals(self):
+        communicators = []
+        try:
+            for user in (self.sender, self.recipient):
+                token = AccessToken.for_user(user)
+                communicator = WebsocketCommunicator(
+                    application,
+                    f'/ws/chat/calls/?token={token}',
+                )
+                connected, _ = await communicator.connect()
+                self.assertTrue(connected)
+                communicators.append(communicator)
+
+            await communicators[0].send_json_to({
+                'action': 'call_start',
+                'room_id': self.private_room.id,
+                'call_type': 'video',
+            })
+            received = await communicators[1].receive_json_from()
+
+            self.assertEqual(received['action'], 'call_start')
+            self.assertEqual(received['room_id'], self.private_room.id)
+            self.assertEqual(received['call_type'], 'video')
         finally:
             for communicator in communicators:
                 await communicator.disconnect()

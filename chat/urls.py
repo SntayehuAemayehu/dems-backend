@@ -5,6 +5,7 @@ from . import views
 
 urlpatterns = [
     # Chat Rooms
+    path('rooms/bulk-delete/', views.BulkDeleteChatRoomsView.as_view(), name='chat-rooms-bulk-delete'),
     path('rooms/', views.ChatRoomListView.as_view(), name='chat-rooms'),
     path('rooms/<int:pk>/', views.ChatRoomDetailView.as_view(), name='chat-room-detail'),
     path('groups/', views.GroupChatCreateView.as_view(), name='chat-groups'),

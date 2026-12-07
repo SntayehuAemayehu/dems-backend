@@ -46,7 +46,7 @@ class ChatCallConsumer(AsyncJsonWebsocketConsumer):
             return
         participant_ids = await self.get_room_participant_ids(room_id)
         if self.user.id not in participant_ids:
-            await self.send_json({'error': 'You are not a participant in this group'})
+            await self.send_json({'error': 'You are not a participant in this chat'})
             return
 
         event = {
@@ -97,7 +97,6 @@ class ChatCallConsumer(AsyncJsonWebsocketConsumer):
         room = ChatRoom.objects.filter(
             id=room_id,
             is_active=True,
-            room_type='GROUP',
         ).first()
         if not room:
             return []

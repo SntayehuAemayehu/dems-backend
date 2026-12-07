@@ -34,6 +34,7 @@ urlpatterns = [
     
     # Live Class
     path('<int:course_id>/start-live/', views.StartLiveClassView.as_view(), name='start-live'),
+    path('<int:course_id>/end-live/', views.EndLiveClassView.as_view(), name='end-live'),
     
     # Assignments
     path('<int:course_id>/assignments/', views.AssignmentListView.as_view(), name='course-assignments'),

@@ -46,6 +46,60 @@ class ChatRoomListView(generics.ListCreateAPIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+class BulkDeleteChatRoomsView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        room_ids = request.data.get('room_ids')
+        if (
+            not isinstance(room_ids, list)
+            or not room_ids
+            or any(isinstance(room_id, bool) or not str(room_id).isdigit() for room_id in room_ids)
+        ):
+            return Response(
+                {'error': 'room_ids must be a non-empty list of room IDs'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        room_ids = {int(room_id) for room_id in room_ids}
+        accessible_ids = list(
+            ChatRoom.objects.filter(
+                id__in=room_ids,
+                participants=request.user,
+                is_active=True,
+            ).values_list('id', flat=True)
+        )
+        if not accessible_ids:
+            return Response(
+                {'error': 'No selected conversations are available'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        now = timezone.now()
+        with transaction.atomic():
+            states = ChatRoomUserState.objects.filter(
+                user=request.user,
+                room_id__in=accessible_ids,
+            )
+            existing_room_ids = set(states.values_list('room_id', flat=True))
+            states.update(cleared_at=now, is_hidden=True)
+            ChatRoomUserState.objects.bulk_create([
+                ChatRoomUserState(
+                    user=request.user,
+                    room_id=room_id,
+                    cleared_at=now,
+                    is_hidden=True,
+                )
+                for room_id in accessible_ids
+                if room_id not in existing_room_ids
+            ])
+
+        return Response({
+            'message': 'Selected conversations removed from your list',
+            'deleted_count': len(accessible_ids),
+        })
+
+
 class ChatRoomDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ChatRoomSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -75,6 +129,27 @@ class ChatRoomDetailView(generics.RetrieveUpdateDestroyAPIView):
     
     def delete(self, request, *args, **kwargs):
         room = self.get_object()
+        delete_for_everyone = request.data.get('for_everyone', False)
+        if not isinstance(delete_for_everyone, bool):
+            return Response(
+                {'error': 'for_everyone must be a boolean'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if delete_for_everyone:
+            if room.room_type != 'PRIVATE':
+                return Response(
+                    {'error': 'Chats can only be deleted for everyone in private conversations'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            with transaction.atomic():
+                Message.objects.filter(room=room, is_deleted=False).update(
+                    is_deleted=True,
+                    deleted_by=request.user,
+                )
+                room.is_active = False
+                room.save(update_fields=['is_active'])
+            return Response({'message': 'Chat deleted for everyone'})
+
         ChatRoomUserState.objects.update_or_create(
             room=room,
             user=request.user,
@@ -336,6 +411,25 @@ class ClearChatHistoryView(APIView):
         except ChatRoom.DoesNotExist:
             return Response({'error': 'Chat room not found'}, status=status.HTTP_404_NOT_FOUND)
 
+        delete_for_everyone = request.data.get('for_everyone', False)
+        if not isinstance(delete_for_everyone, bool):
+            return Response(
+                {'error': 'for_everyone must be a boolean'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if delete_for_everyone:
+            if room.room_type != 'PRIVATE':
+                return Response(
+                    {'error': 'History can only be cleared for everyone in private conversations'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            Message.objects.filter(room=room, is_deleted=False).update(
+                is_deleted=True,
+                deleted_by=request.user,
+            )
+            room.save()
+            return Response({'message': 'Chat history cleared for everyone'})
+
         ChatRoomUserState.objects.update_or_create(
             room=room,
             user=request.user,
@@ -368,6 +462,44 @@ class MessageListView(generics.ListCreateAPIView):
         if room_state and room_state.cleared_at:
             queryset = queryset.filter(created_at__gt=room_state.cleared_at)
         return queryset
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        raw_known_ids = request.query_params.get('known_message_ids', '')
+        known_ids = []
+        for value in raw_known_ids.split(',')[:500]:
+            try:
+                known_ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+
+        room = ChatRoom.objects.filter(
+            id=self.kwargs.get('room_id'),
+            participants=request.user,
+        ).first()
+        deleted_ids = []
+        if room and known_ids:
+            if room.is_active:
+                deleted_ids = list(
+                    Message.objects.filter(
+                        room=room,
+                        id__in=known_ids,
+                        is_deleted=True,
+                    ).values_list('id', flat=True)
+                )
+            else:
+                deleted_ids = known_ids
+
+        if isinstance(response.data, dict):
+            response.data['deleted_message_ids'] = deleted_ids
+            response.data['room_deleted'] = bool(room and not room.is_active)
+        else:
+            response.data = {
+                'results': response.data,
+                'deleted_message_ids': deleted_ids,
+                'room_deleted': bool(room and not room.is_active),
+            }
+        return response
 
     def create(self, request, *args, **kwargs):
         room_id = self.kwargs.get('room_id')
