@@ -1,7 +1,7 @@
 # payments/payment_methods/simulate.py
 
 from .base import BasePaymentMethod
-from ..models import PaymentProof, PaymentTransaction
+from ..models import PaymentProof, PaymentTransaction, payment_owner_fields
 from django.utils import timezone
 import uuid
 
@@ -18,7 +18,7 @@ class SimulateMethod(BasePaymentMethod):
         reference = f"DEMO-{uuid.uuid4().hex[:8].upper()}"
         
         transaction = PaymentTransaction.objects.create(
-            student=student,
+            **payment_owner_fields(student),
             tx_ref=reference,
             amount=amount,
             payment_method=self.method_id,
@@ -47,7 +47,7 @@ class SimulateMethod(BasePaymentMethod):
             
             # Create payment proof
             PaymentProof.objects.create(
-                student=transaction.student,
+                **payment_owner_fields(transaction.student_record),
                 transaction_id=transaction.tx_ref,
                 amount=transaction.amount,
                 bank_name='DEMO PAYMENT',
@@ -58,7 +58,7 @@ class SimulateMethod(BasePaymentMethod):
             )
             
             # Update student payment status
-            student = transaction.student
+            student = transaction.student_record
             student.payment_status = 'VERIFIED'
             student.save()
             

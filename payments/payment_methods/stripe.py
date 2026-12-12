@@ -1,7 +1,7 @@
 # payments/payment_methods/stripe.py
 
 from .base import BasePaymentMethod
-from ..models import PaymentTransaction
+from ..models import PaymentTransaction, payment_owner_fields
 from django.conf import settings
 import stripe
 from django.utils import timezone
@@ -43,7 +43,7 @@ class StripeMethod(BasePaymentMethod):
             
             # Create transaction record
             transaction = PaymentTransaction.objects.create(
-                student=student,
+                **payment_owner_fields(student),
                 tx_ref=reference,
                 amount=amount,
                 payment_method=self.method_id,

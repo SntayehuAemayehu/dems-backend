@@ -23,9 +23,22 @@ from io import BytesIO
 from django.http import HttpResponse
 from django.conf import settings
 from django.shortcuts import redirect
-from .models import PaymentProof, Invoice, PaymentTransaction, PaymentRollback
+from .models import (
+    PaymentProof,
+    Invoice,
+    PaymentTransaction,
+    PaymentRollback,
+    get_payment_owner,
+    payment_owner_fields,
+)
 from .serializers import PaymentProofSerializer, InvoiceSerializer
-from accounts.models import StudentProfile, Department, RegistrationConfig
+from accounts.models import (
+    StudentProfile,
+    PendingStudentRegistration,
+    Department,
+    RegistrationConfig,
+    get_student_record_for_user,
+)
 from notifications.utils import send_notification
 from analytics.models import SystemConfig, FeeStructure
 import logging
@@ -40,8 +53,11 @@ logger = logging.getLogger(__name__)
 
 def payment_submission_block_reason(student, semester=None, academic_year=None):
     """Block duplicate submissions while a proof or transaction is pending."""
+    if isinstance(student, PendingStudentRegistration) and student.is_expired:
+        return 'This registration expired after 3 days. Please register again.'
+
     proofs = PaymentProof.objects.filter(
-        student=student,
+        **payment_owner_fields(student),
         status__in=('PENDING', 'VERIFIED'),
         is_rolled_back=False,
     )
@@ -54,7 +70,10 @@ def payment_submission_block_reason(student, semester=None, academic_year=None):
     if proofs.exists():
         return 'A payment proof is already pending verification.'
 
-    if PaymentTransaction.objects.filter(student=student, status='PENDING').exists():
+    if PaymentTransaction.objects.filter(
+        **payment_owner_fields(student),
+        status='PENDING',
+    ).exists():
         return 'A payment transaction is still pending.'
 
     return None
@@ -64,9 +83,8 @@ class PaymentEligibilityView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response(
                 {'can_submit': False, 'reason': 'Student profile not found.'},
                 status=status.HTTP_404_NOT_FOUND,
@@ -120,9 +138,8 @@ class GeneratePaymentQRView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({'error': 'Student profile not found'}, status=404)
         
         # Get payment details
@@ -201,9 +218,8 @@ class GeneratePaymentQRView(APIView):
     
     def post(self, request):
         """Generate QR code and return as base64 for frontend"""
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({'error': 'Student profile not found'}, status=404)
         
         method_id = request.data.get('method', 'bank_transfer')
@@ -293,9 +309,8 @@ class PaymentInitializeView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def post(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({'error': 'Student profile not found'}, status=404)
         
         method_id = request.data.get('method', 'bank_transfer')
@@ -309,11 +324,31 @@ class PaymentInitializeView(APIView):
         config = RegistrationConfig.objects.filter(
             is_active=True,
         ).order_by('-created_at').first()
+        payment_type = request.data.get('payment_type', 'SEMESTER')
+        semester = request.data.get('semester', config.semester if config else '')
+        academic_year = request.data.get('academic_year', config.academic_year if config else '')
         block_reason = payment_submission_block_reason(
             student,
-            config.semester if config else None,
-            config.academic_year if config else None,
+            semester if payment_type == 'SEMESTER' else None,
+            academic_year if payment_type == 'SEMESTER' else None,
         )
+        if (
+            payment_type == 'SEMESTER'
+            and config
+            and (
+                semester != config.semester
+                or academic_year != config.academic_year
+                or not (
+                    config.registration_start_date
+                    <= timezone.localdate()
+                    <= config.registration_end_date
+                )
+            )
+        ):
+            return Response(
+                {'error': 'Semester payment is outside the configured registration period.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if block_reason:
             return Response(
                 {'error': block_reason, 'status': 'PENDING'},
@@ -321,7 +356,15 @@ class PaymentInitializeView(APIView):
             )
         
         # ✅ FIX: Remove 'amount' and 'method' from data so they don't get passed twice
-        extra_kwargs = {k: v for k, v in request.data.items() if k not in ['amount', 'method']}
+        extra_kwargs = {
+            k: v for k, v in request.data.items()
+            if k not in ['amount', 'method']
+        }
+        extra_kwargs.update({
+            'payment_type': payment_type,
+            'semester': semester,
+            'academic_year': academic_year,
+        })
         
         # Initialize payment
         result = method.initialize_payment(student, amount, **extra_kwargs)
@@ -375,9 +418,8 @@ class PaymentStatusView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({
                 'is_verified': False,
                 'status': 'NO_PROFILE',
@@ -389,7 +431,7 @@ class PaymentStatusView(APIView):
         
         # Get recent transactions
         transactions = PaymentTransaction.objects.filter(
-            student=student
+            **payment_owner_fields(student)
         ).order_by('-created_at')[:5]
         
         return Response({
@@ -451,9 +493,8 @@ class PaymentProofUploadView(APIView):
     
     def post(self, request):
         try:
-            try:
-                student = StudentProfile.objects.get(user=request.user)
-            except StudentProfile.DoesNotExist:
+            student = get_student_record_for_user(request.user)
+            if student is None:
                 return Response(
                     {'error': 'Student profile not found'},
                     status=status.HTTP_404_NOT_FOUND,
@@ -534,7 +575,10 @@ class PaymentProofUploadView(APIView):
                 )
             
             with transaction.atomic():
-                student = StudentProfile.objects.select_for_update().get(pk=student.pk)
+                if isinstance(student, PendingStudentRegistration):
+                    student = PendingStudentRegistration.objects.select_for_update().get(pk=student.pk)
+                else:
+                    student = StudentProfile.objects.select_for_update().get(pk=student.pk)
                 block_reason = payment_submission_block_reason(
                     student,
                     semester if payment_type == 'SEMESTER' else None,
@@ -550,7 +594,7 @@ class PaymentProofUploadView(APIView):
                     transaction_id=transaction_id,
                 ).first()
                 if existing_proof and (
-                    existing_proof.student_id != student.id
+                    get_payment_owner(existing_proof) != student
                     or existing_proof.status not in ['REJECTED', 'NEED_RESUBMISSION']
                 ):
                     return Response(
@@ -575,7 +619,7 @@ class PaymentProofUploadView(APIView):
                     payment_proof = existing_proof
                 else:
                     payment_proof = PaymentProof.objects.create(
-                        student=student,
+                        **payment_owner_fields(student),
                         transaction_id=transaction_id,
                         amount=amount_decimal,
                         bank_name=bank_name,
@@ -642,16 +686,16 @@ class PaymentProofListView(APIView):
 
             queryset = PaymentProof.objects.select_related(
                 'student__user',
+                'pending_registration__user',
                 'verified_by',
                 'rolled_back_by',
             )
 
             if user.role == 'STUDENT':
-                try:
-                    student = StudentProfile.objects.get(user=user)
-                except StudentProfile.DoesNotExist:
+                student = get_student_record_for_user(user)
+                if student is None:
                     return Response([], status=status.HTTP_200_OK)
-                queryset = queryset.filter(student=student)
+                queryset = queryset.filter(**payment_owner_fields(student))
             elif user.role in ['FINANCE', 'ADMIN', 'REGISTRAR', 'DEPT_HEAD']:
                 status_filter = request.query_params.get('status')
                 if status_filter:
@@ -660,7 +704,8 @@ class PaymentProofListView(APIView):
                 search = request.query_params.get('search')
                 if search:
                     queryset = queryset.filter(
-                        student__user__full_name__icontains=search
+                        Q(student__user__full_name__icontains=search)
+                        | Q(pending_registration__user__full_name__icontains=search)
                     )
             else:
                 return Response([], status=status.HTTP_200_OK)
@@ -714,7 +759,7 @@ class PaymentProofVerifyView(APIView):
             payment_proof.verified_at = timezone.now()
             payment_proof.save()
             
-            student = payment_proof.student
+            student = get_payment_owner(payment_proof)
             student.payment_status = 'VERIFIED'
             student.save()
             
@@ -749,14 +794,36 @@ class PaymentProofVerifyView(APIView):
                     is_allowed=False
                 ).update(is_allowed=True)
                 
-                # ✅ SEND NOTIFICATION - ACCESS RESTORED
-                send_notification(
-                    recipient_user=student.user,
-                    title='✅ Payment Verified - Access Restored!',
-                    message=f'Your payment of ETB {payment_proof.amount} has been verified. ALL services are now restored!',
-                    notification_type='PAYMENT_VERIFIED',
-                    link='/dashboard'
-                )
+                if payment_proof.payment_type == 'SEMESTER':
+                    send_notification(
+                        recipient_user=student.user,
+                        title='Payment Verified - Awaiting Registration',
+                        message=(
+                            f'Your payment of ETB {payment_proof.amount} has been verified. '
+                            'Please wait for the Registrar to complete your semester registration.'
+                        ),
+                        notification_type='PAYMENT_VERIFIED',
+                        link='/dashboard',
+                    )
+                    send_notification(
+                        recipient_roles=['REGISTRAR'],
+                        title='Student Payment Verified - Registration Required',
+                        message=(
+                            f'{student.user.full_name} paid ETB {payment_proof.amount} '
+                            f'for {payment_proof.academic_year}, Semester {payment_proof.semester}. '
+                            'The student is ready for semester registration.'
+                        ),
+                        notification_type='PAYMENT_VERIFIED',
+                        link='/registrar/dashboard',
+                    )
+                else:
+                    send_notification(
+                        recipient_user=student.user,
+                        title='✅ Payment Verified - Access Restored!',
+                        message=f'Your payment of ETB {payment_proof.amount} has been verified. ALL services are now restored!',
+                        notification_type='PAYMENT_VERIFIED',
+                        link='/dashboard'
+                    )
                 
                 # ✅ LOG THE ACTION
                 from analytics.models import SystemLog
@@ -774,7 +841,11 @@ class PaymentProofVerifyView(APIView):
                 )
                 
                 return Response({
-                    'message': 'Payment approved - Access RESTORED!',
+                    'message': (
+                        'Payment approved. The Registrar has been notified to register the student.'
+                        if payment_proof.payment_type == 'SEMESTER'
+                        else 'Payment approved - Access RESTORED!'
+                    ),
                     'student_id': student.student_id,
                     'payment_status': student.payment_status,
                     'access_restored': True,
@@ -818,6 +889,7 @@ class PaymentProofVerifyView(APIView):
         
         elif action == 'reject':
             reason = request.data.get('reason', 'No reason provided')
+            student = get_payment_owner(payment_proof)
             payment_proof.status = 'REJECTED'
             payment_proof.rejection_reason = reason
             payment_proof.verified_by = request.user
@@ -825,7 +897,7 @@ class PaymentProofVerifyView(APIView):
             payment_proof.save()
             
             send_notification(
-                recipient_user=payment_proof.student.user,
+                recipient_user=student.user,
                 title='❌ Payment Rejected',
                 message=f'Your payment of ETB {payment_proof.amount} has been rejected. Reason: {reason}',
                 notification_type='PAYMENT_REJECTED',
@@ -836,12 +908,13 @@ class PaymentProofVerifyView(APIView):
         
         elif action == 'need_resubmission':
             reason = request.data.get('reason', 'Please upload a clearer image')
+            student = get_payment_owner(payment_proof)
             payment_proof.status = 'NEED_RESUBMISSION'
             payment_proof.rejection_reason = reason
             payment_proof.save()
             
             send_notification(
-                recipient_user=payment_proof.student.user,
+                recipient_user=student.user,
                 title='📤 Payment Resubmission Required',
                 message=f'Your payment proof needs resubmission. Reason: {reason}',
                 notification_type='PAYMENT_RESUBMIT',
@@ -856,9 +929,8 @@ class MyBalanceView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({'balance_due': 0, 'payment_status': 'PENDING'})
         
         from analytics.models import StudentPaymentSchedule, FeeStructure
@@ -866,10 +938,12 @@ class MyBalanceView(APIView):
         total_due = 0
         
         # 1. Check for active payment schedules
-        schedules = StudentPaymentSchedule.objects.filter(
-            student=student,
-            status__in=['PENDING', 'OVERDUE', 'LOCKED']
-        )
+        schedules = StudentPaymentSchedule.objects.none()
+        if isinstance(student, StudentProfile):
+            schedules = StudentPaymentSchedule.objects.filter(
+                student=student,
+                status__in=['PENDING', 'OVERDUE', 'LOCKED']
+            )
         
         for schedule in schedules:
             total_due += float(schedule.total_amount)
@@ -923,12 +997,11 @@ class InvoiceListView(APIView):
         params = []
         
         if user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
-                where_clauses.append("i.student_id = %s")
-                params.append(student.id)
-            except StudentProfile.DoesNotExist:
+            student = get_student_record_for_user(user)
+            if not isinstance(student, StudentProfile):
                 return Response([], status=status.HTTP_200_OK)
+            where_clauses.append("i.student_id = %s")
+            params.append(student.id)
         elif user.role not in ['FINANCE', 'ADMIN']:
             return Response([], status=status.HTTP_200_OK)
         
@@ -1035,14 +1108,8 @@ class PaymentReceiptView(APIView):
         # Check permission
         user = request.user
         if user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
-                if payment.student != student:
-                    return Response(
-                        {'error': 'Permission denied'}, 
-                        status=status.HTTP_403_FORBIDDEN
-                    )
-            except StudentProfile.DoesNotExist:
+            student = get_student_record_for_user(user)
+            if student is None or get_payment_owner(payment) != student:
                 return Response(
                     {'error': 'Permission denied'}, 
                     status=status.HTTP_403_FORBIDDEN
@@ -1078,14 +1145,8 @@ class CancelPaymentView(APIView):
         
         user = request.user
         if user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
-                if payment.student != student:
-                    return Response(
-                        {'error': 'Permission denied'}, 
-                        status=status.HTTP_403_FORBIDDEN
-                    )
-            except StudentProfile.DoesNotExist:
+            student = get_student_record_for_user(user)
+            if student is None or get_payment_owner(payment) != student:
                 return Response(
                     {'error': 'Permission denied'}, 
                     status=status.HTTP_403_FORBIDDEN
@@ -1113,9 +1174,8 @@ class StudentPaymentStatsView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({
                 'total_payments': 0,
                 'total_amount': 0,
@@ -1124,7 +1184,7 @@ class StudentPaymentStatsView(APIView):
                 'rejected': 0,
             })
         
-        payments = PaymentProof.objects.filter(student=student)
+        payments = PaymentProof.objects.filter(**payment_owner_fields(student))
         
         total_amount = 0
         for p in payments:
@@ -1152,61 +1212,51 @@ class StudentFeeAmountView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get(self, request):
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-            
-            department_name = student.department
-            if not department_name:
-                return Response({
-                    'amount': 0,
-                    'message': 'No department assigned',
-                    'has_fee_structure': False
-                }, status=status.HTTP_200_OK)
-            
-            try:
-                department = Department.objects.get(name=department_name)
-            except Department.DoesNotExist:
-                return Response({
-                    'amount': 0,
-                    'message': 'Department not found',
-                    'has_fee_structure': False
-                }, status=status.HTTP_200_OK)
-            
-            try:
-                fee_structure = FeeStructure.objects.filter(
-                    department=department,
-                    is_active=True
-                ).first()
-                
-                if fee_structure:
-                    return Response({
-                        'amount': float(fee_structure.amount),
-                        'payment_period': fee_structure.payment_period.name if fee_structure.payment_period else None,
-                        'payment_period_display': fee_structure.payment_period.name if fee_structure.payment_period else None,
-                        'department': department_name,
-                        'has_fee_structure': True,
-                        'penalty_per_day': float(fee_structure.penalty_per_day),
-                        'grace_period_days': fee_structure.grace_period_days,
-                        'fee_structure_id': fee_structure.id
-                    }, status=status.HTTP_200_OK)
-                else:
-                    return Response({
-                        'amount': 0,
-                        'message': 'No active fee structure for this department',
-                        'has_fee_structure': False
-                    }, status=status.HTTP_200_OK)
-                    
-            except FeeStructure.DoesNotExist:
-                return Response({
-                    'amount': 0,
-                    'message': 'No fee structure found for this department',
-                    'has_fee_structure': False
-                }, status=status.HTTP_200_OK)
-                
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response({
                 'error': 'Student profile not found'
             }, status=status.HTTP_404_NOT_FOUND)
+            
+        department_name = student.department
+        if not department_name:
+            return Response({
+                'amount': 0,
+                'message': 'No department assigned',
+                'has_fee_structure': False
+            }, status=status.HTTP_200_OK)
+            
+        try:
+            department = Department.objects.get(name=department_name)
+        except Department.DoesNotExist:
+            return Response({
+                'amount': 0,
+                'message': 'Department not found',
+                'has_fee_structure': False
+            }, status=status.HTTP_200_OK)
+            
+        fee_structure = FeeStructure.objects.filter(
+            department=department,
+            is_active=True
+        ).first()
+                
+        if fee_structure:
+            return Response({
+                'amount': float(fee_structure.amount),
+                'payment_period': fee_structure.payment_period.name if fee_structure.payment_period else None,
+                'payment_period_display': fee_structure.payment_period.name if fee_structure.payment_period else None,
+                'department': department_name,
+                'has_fee_structure': True,
+                'penalty_per_day': float(fee_structure.penalty_per_day),
+                'grace_period_days': fee_structure.grace_period_days,
+                'fee_structure_id': fee_structure.id
+            }, status=status.HTTP_200_OK)
+                
+        return Response({
+            'amount': 0,
+            'message': 'No active fee structure for this department',
+            'has_fee_structure': False
+        }, status=status.HTTP_200_OK)
  # payments/views.py - ADD PAYMENT ROLLBACK VIEW
 
 # payments/views.py - ADD THESE VIEWS (Append to existing file)
@@ -1263,10 +1313,11 @@ class PaymentRollbackView(APIView):
             with transaction.atomic():
                 # Perform rollback
                 payment.rollback(request.user, reason, notes)
+                student_record = get_payment_owner(payment)
                 
                 # Send notification to student
                 send_notification(
-                    recipient_user=payment.student.user,
+                    recipient_user=student_record.user,
                     title='🔄 Payment Rolled Back',
                     message=f'Your payment of ETB {payment.amount} has been rolled back. Reason: {reason}',
                     notification_type='SYSTEM_ALERT',
@@ -1277,7 +1328,7 @@ class PaymentRollbackView(APIView):
                 send_notification(
                     recipient_roles=['FINANCE', 'ADMIN'],
                     title='🔄 Payment Rolled Back',
-                    message=f'Payment of ETB {payment.amount} for {payment.student.user.full_name} has been rolled back by {request.user.full_name}. Reason: {reason}',
+                    message=f'Payment of ETB {payment.amount} for {student_record.user.full_name} has been rolled back by {request.user.full_name}. Reason: {reason}',
                     notification_type='SYSTEM_ALERT',
                     link='/finance/dashboard'
                 )
@@ -1293,8 +1344,8 @@ class PaymentRollbackView(APIView):
                     'payment_id': payment.id,
                     'transaction_id': payment.transaction_id,
                     'amount': str(payment.amount),
-                    'student': payment.student.user.full_name,
-                    'student_id': payment.student.student_id,
+                    'student': student_record.user.full_name,
+                    'student_id': student_record.student_id,
                     'rollback_reason': reason,
                     'rolled_back_at': payment.rolled_back_at.isoformat() if payment.rolled_back_at else None,
                     'original_status': payment.original_status,
@@ -1324,16 +1375,22 @@ class PaymentRollbackListView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        rollbacks = PaymentRollback.objects.all().select_related('payment', 'student', 'rolled_by').order_by('-created_at')
+        rollbacks = PaymentRollback.objects.all().select_related(
+            'payment',
+            'student__user',
+            'pending_registration__user',
+            'rolled_by',
+        ).order_by('-created_at')
         
         result = []
         for rollback in rollbacks:
+            student_record = rollback.pending_registration or rollback.student
             result.append({
                 'id': rollback.id,
                 'payment_id': rollback.payment.id,
                 'transaction_id': rollback.payment.transaction_id,
-                'student_name': rollback.student.user.full_name if rollback.student else 'Unknown',
-                'student_id': rollback.student.student_id if rollback.student else '',
+                'student_name': student_record.user.full_name if student_record else 'Unknown',
+                'student_id': student_record.student_id if student_record else '',
                 'amount': float(rollback.amount),
                 'rolled_by': rollback.rolled_by.full_name if rollback.rolled_by else 'System',
                 'reason': rollback.reason,
@@ -1384,16 +1441,17 @@ class PaymentReversalView(APIView):
                 payment.rollback_notes = ''
                 
                 # Restore student payment status
+                student_record = get_payment_owner(payment)
                 if payment.original_payment_status:
-                    payment.student.payment_status = payment.original_payment_status
-                    payment.student.save()
+                    student_record.payment_status = payment.original_payment_status
+                    student_record.save()
                 
                 payment.save()
                 
                 # Create reversal record
                 PaymentRollback.objects.create(
                     payment=payment,
-                    student=payment.student,
+                    **payment_owner_fields(student_record),
                     rolled_by=request.user,
                     reason=f"Rollback reversed: {reason}",
                     amount=payment.amount,
@@ -1403,7 +1461,7 @@ class PaymentReversalView(APIView):
                 )
                 
                 send_notification(
-                    recipient_user=payment.student.user,
+                    recipient_user=student_record.user,
                     title='🔄 Rollback Reversed',
                     message=f'The rollback of your payment ETB {payment.amount} has been reversed by Admin.',
                     notification_type='SYSTEM_ALERT',
@@ -1477,14 +1535,8 @@ class PaymentReceiptDownloadView(APIView):
         # Check permission
         user = request.user
         if user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
-                if payment.student != student:
-                    return Response(
-                        {'error': 'Permission denied'},
-                        status=status.HTTP_403_FORBIDDEN
-                    )
-            except StudentProfile.DoesNotExist:
+            student = get_student_record_for_user(user)
+            if student is None or get_payment_owner(payment) != student:
                 return Response(
                     {'error': 'Permission denied'},
                     status=status.HTTP_403_FORBIDDEN

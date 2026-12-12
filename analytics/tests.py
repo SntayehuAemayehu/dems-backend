@@ -7,7 +7,12 @@ from django.test import RequestFactory, TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from accounts.models import Department, StudentProfile, User
+from accounts.models import (
+    Department,
+    PendingStudentRegistration,
+    StudentProfile,
+    User,
+)
 from analytics.models import GamificationEvent, SystemLog
 from courses.models import Assignment, AssignmentSubmission, Course, Enrollment
 from exams.models import Exam, ExamAttempt
@@ -16,11 +21,49 @@ from analytics.views import (
     AdminUserDetailView,
     AdminUsersView,
     ClearSystemLogsView,
+    CheckStudentAccessView,
     RealtimeDashboardView,
 )
 from middleware.activity_log import ActivityLogMiddleware
 from services.ai_learning_assistant import AILearningAssistant
 from services.gamification import GamificationEngine
+
+
+class PendingRegistrationDashboardAccessTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='new-student@example.test',
+            password='test-password',
+            full_name='New Student',
+            role='STUDENT',
+        )
+        self.factory = APIRequestFactory()
+
+    def test_pending_student_can_open_dashboard_while_payment_is_pending(self):
+        PendingStudentRegistration.objects.create(user=self.user)
+        request = self.factory.get('/api/analytics/check-access/')
+        force_authenticate(request, user=self.user)
+
+        response = CheckStudentAccessView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['has_access'])
+        self.assertEqual(response.data['status'], 'REGISTRATION_FLOW')
+        self.assertFalse(response.data['payment_verified'])
+
+    def test_expired_pending_registration_does_not_get_dashboard_access(self):
+        PendingStudentRegistration.objects.create(
+            user=self.user,
+            expires_at=timezone.now() - timedelta(seconds=1),
+        )
+        request = self.factory.get('/api/analytics/check-access/')
+        force_authenticate(request, user=self.user)
+
+        response = CheckStudentAccessView.as_view()(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data['has_access'])
+        self.assertEqual(response.data['status'], 'REGISTRATION_EXPIRED')
 
 
 class StudentFeatureServiceTests(TestCase):

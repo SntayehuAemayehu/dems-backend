@@ -1,7 +1,7 @@
 # payments/serializers.py - COMPLETE FIXED
 
 from rest_framework import serializers
-from .models import PaymentProof, Invoice
+from .models import PaymentProof, Invoice, get_payment_owner
 
 # payments/serializers.py - UPDATE PaymentProofSerializer
 
@@ -28,10 +28,12 @@ class PaymentProofSerializer(serializers.ModelSerializer):
         read_only_fields = ['uploaded_at', 'verified_at', 'status', 'student', 'receipt_image']
     
     def get_student_name(self, obj):
-        return obj.student.user.full_name if obj.student and obj.student.user else None
+        student_record = get_payment_owner(obj)
+        return student_record.user.full_name if student_record and student_record.user else None
     
     def get_student_id(self, obj):
-        return obj.student.student_id if obj.student else None
+        student_record = get_payment_owner(obj)
+        return student_record.student_id if student_record else None
     
     def get_verified_by_name(self, obj):
         return obj.verified_by.full_name if obj.verified_by else None

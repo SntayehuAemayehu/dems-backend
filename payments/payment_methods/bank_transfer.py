@@ -1,7 +1,7 @@
 # payments/payment_methods/bank_transfer.py
 
 from .base import BasePaymentMethod
-from ..models import PaymentProof, PaymentTransaction
+from ..models import PaymentProof, PaymentTransaction, payment_owner_fields
 from accounts.models import StudentProfile
 from django.utils import timezone
 import uuid
@@ -27,7 +27,7 @@ class BankTransferMethod(BasePaymentMethod):
         
         # Create transaction record
         transaction = PaymentTransaction.objects.create(
-            student=student,
+            **payment_owner_fields(student),
             tx_ref=reference,
             amount=amount,
             payment_method=self.method_id,

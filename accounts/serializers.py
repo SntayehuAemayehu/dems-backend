@@ -3,7 +3,15 @@
 from rest_framework import serializers
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
-from .models import User, StudentProfile, TeacherProfile, Department, RegistrationConfig
+from django.db import transaction
+from .models import (
+    User,
+    StudentProfile,
+    PendingStudentRegistration,
+    TeacherProfile,
+    Department,
+    RegistrationConfig,
+)
 
 
 # ============= USER SERIALIZER =============
@@ -28,10 +36,13 @@ class UserSerializer(serializers.ModelSerializer):
     
     def get_student_profile(self, obj):
         try:
-            # ✅ PASS CONTEXT HERE (This was missing!)
-            return StudentProfileSerializer(obj.student_profile, context=self.context).data
-        except:
-            return None
+            student_record = obj.student_profile
+        except StudentProfile.DoesNotExist:
+            try:
+                student_record = obj.pending_student_registration
+            except PendingStudentRegistration.DoesNotExist:
+                return None
+        return StudentProfileSerializer(student_record, context=self.context).data
     
     def get_teacher_profile(self, obj):
         try:
@@ -46,45 +57,54 @@ class UserSerializer(serializers.ModelSerializer):
 class RegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
     confirm_password = serializers.CharField(write_only=True, required=True)
-    role = serializers.ChoiceField(choices=User.ROLE_CHOICES, default='STUDENT')
     department = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     registration_type = serializers.ChoiceField(choices=StudentProfile.REGISTRATION_TYPE_CHOICES, default='FRESH')
+    year = serializers.IntegerField(required=False, min_value=1)
+    semester = serializers.IntegerField(required=False, min_value=1)
     
     class Meta:
         model = User
-        fields = ['email', 'full_name', 'phone', 'password', 'confirm_password', 'role', 'department', 'registration_type']
+        fields = ['email', 'full_name', 'phone', 'password', 'confirm_password', 'department', 'registration_type', 'year', 'semester']
     
     def validate(self, attrs):
         if attrs['password'] != attrs['confirm_password']:
             raise serializers.ValidationError({"password": "Password fields didn't match."})
-        
-        if attrs.get('role') == 'STUDENT':
-            department_value = attrs.get('department', '')
+        department_value = attrs.get('department', '')
+        registration_type = attrs.get('registration_type', 'FRESH')
+        if registration_type == 'FRESH':
+            attrs['department'] = ''
+            attrs['year'] = 1
+            attrs['semester'] = 1
+            return attrs
+        if not department_value:
+            raise serializers.ValidationError({"department": "Department is required for students."})
             
-            if not department_value:
-                raise serializers.ValidationError({"department": "Department is required for students."})
+        department = None
             
-            department = None
+        try:
+            dept_id = int(department_value)
+            department = Department.objects.filter(id=dept_id).first()
+            if department:
+                attrs['department'] = department.name
+        except (ValueError, TypeError):
+            pass
             
-            try:
-                dept_id = int(department_value)
-                department = Department.objects.filter(id=dept_id).first()
-                if department:
-                    attrs['department'] = department.name
-            except (ValueError, TypeError):
-                pass
+        if not department:
+            department = Department.objects.filter(name__iexact=department_value).first()
+            if department:
+                attrs['department'] = department.name
             
-            if not department:
-                department = Department.objects.filter(name__iexact=department_value).first()
-                if department:
-                    attrs['department'] = department.name
-            
-            if not department:
-                available = Department.objects.values_list('name', flat=True)
-                available_list = ', '.join(list(available))
-                raise serializers.ValidationError({
-                    "department": f"Department '{department_value}' does not exist. Available departments: {available_list}"
-                })
+        if not department:
+            available = Department.objects.values_list('name', flat=True)
+            available_list = ', '.join(list(available))
+            raise serializers.ValidationError({
+                "department": f"Department '{department_value}' does not exist. Available departments: {available_list}"
+            })
+
+        if not attrs.get('year'):
+            raise serializers.ValidationError({"year": "Year is required for non-freshman students."})
+        if not attrs.get('semester'):
+            raise serializers.ValidationError({"semester": "Semester is required for non-freshman students."})
         
         return attrs
     
@@ -92,61 +112,27 @@ class RegisterSerializer(serializers.ModelSerializer):
         validated_data.pop('confirm_password')
         department_name = validated_data.pop('department', '')
         registration_type = validated_data.pop('registration_type', 'FRESH')
+        year = validated_data.pop('year', 1)
+        semester = validated_data.pop('semester', 1)
         phone = validated_data.get('phone', '')
-        role = validated_data.get('role', 'STUDENT')
+        validated_data['role'] = 'STUDENT'
         
-        user = User.objects.create_user(**validated_data)
-        if phone:
-            user.phone = phone
-            user.save()
-        if role == 'STUDENT':
-            student = StudentProfile.objects.create(
+        with transaction.atomic():
+            user = User.objects.create_user(is_active=True, **validated_data)
+            if phone:
+                user.phone = phone
+                user.save(update_fields=['phone'])
+            PendingStudentRegistration.objects.create(
                 user=user,
                 department=department_name,
                 registration_type=registration_type,
-                payment_status='PENDING'
+                year=year if registration_type == 'SENIOR' else 1,
+                current_semester=semester if registration_type == 'SENIOR' else 1,
+                payment_status='PENDING',
+                documents_submitted=False,
+                documents_status='NOT_SUBMITTED',
             )
-        
-        elif role == 'TEACHER':
-            TeacherProfile.objects.create(
-                user=user,
-                department=department_name,
-                employee_id=f"TCH{user.id:06d}"
-            )
-        
-        elif role == 'DEPT_HEAD':
-            TeacherProfile.objects.create(
-                user=user,
-                department=department_name,
-                employee_id=f"HOD{user.id:06d}"
-            )
-            if department_name:
-                department = Department.objects.filter(name=department_name).first()
-                if department:
-                    department.head = user
-                    department.save()
-        
-        elif role == 'FINANCE':
-            TeacherProfile.objects.create(
-                user=user,
-                department='Finance Department',
-                employee_id=f"FIN{user.id:06d}"
-            )
-        
-        elif role == 'REGISTRAR':
-            TeacherProfile.objects.create(
-                user=user,
-                department='Registrar Office',
-                employee_id=f"REG{user.id:06d}"
-            )
-        
-        elif role == 'ADMIN':
-            TeacherProfile.objects.create(
-                user=user,
-                department='Administration',
-                employee_id=f"ADM{user.id:06d}"
-            )
-        
+
         return user
 
 
@@ -172,10 +158,16 @@ class LoginSerializer(serializers.Serializer):
         return attrs
 
 
+class StudentUserSummarySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['id', 'email', 'full_name', 'phone', 'role']
+
+
 # ============= STUDENT PROFILE SERIALIZER =============
 
 class StudentProfileSerializer(serializers.ModelSerializer):
-    user = UserSerializer(read_only=True)
+    user = StudentUserSummarySerializer(read_only=True)
     can_access_services = serializers.SerializerMethodField()
     can_upload_documents = serializers.SerializerMethodField()
     registration_period_open = serializers.SerializerMethodField()
@@ -186,6 +178,7 @@ class StudentProfileSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'user', 'student_id', 'date_of_birth', 'gender', 'address',
             'enrollment_date', 'year', 'current_semester', 'department', 'program',
+            'national_id_number', 'registration_document',
             'cgpa', 'total_credits', 'payment_status', 'documents_verified',
             'is_enrolled', 'leaderboard_visible', 'grade_8_certificate', 'grade_12_certificate',
             'transcript', 'other_documents', 'documents_submitted',
@@ -251,11 +244,17 @@ class DepartmentSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = Department
-        fields = ['id', 'name', 'code', 'description', 'head', 'head_name', 'established_year', 'student_count']
+        fields = [
+            'id', 'name', 'code', 'description', 'head', 'head_name',
+            'established_year', 'duration_years', 'semesters_per_year',
+            'student_count',
+        ]
         extra_kwargs = {
             'head': {'required': False, 'allow_null': True},
             'description': {'required': False, 'allow_blank': True},
             'established_year': {'required': False, 'allow_null': True},
+            'duration_years': {'required': False, 'allow_null': True, 'min_value': 1, 'max_value': 5},
+            'semesters_per_year': {'required': False, 'allow_null': True, 'min_value': 1, 'max_value': 3},
         }
     
     def get_head_name(self, obj):

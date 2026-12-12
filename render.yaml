@@ -35,6 +35,30 @@ services:
           name: dems-db
           property: connectionString
 
+  - type: cron
+    name: dems-expired-registration-cleanup
+    env: python
+    plan: starter
+    schedule: "*/15 * * * *"
+    buildCommand: |
+      apt-get update && apt-get install -y libmagic1
+      pip install --upgrade pip
+      pip install --no-cache-dir -r requirements-render.txt
+    startCommand: python manage.py cleanup_expired_registrations
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.3
+      - key: DJANGO_SETTINGS_MODULE
+        value: dems_backend.settings
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dems-db
+          property: connectionString
+
 databases:
   - name: dems-db
     plan: free

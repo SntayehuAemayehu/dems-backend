@@ -36,3 +36,27 @@ class Certificate(models.Model):
 
     def __str__(self):
         return f"{self.certification_id} - {self.student} - {self.course.course_code}"
+
+
+class AcademicTranscript(models.Model):
+    student = models.OneToOneField(
+        'accounts.StudentProfile',
+        on_delete=models.CASCADE,
+        related_name='academic_transcript',
+    )
+    transcript_id = models.CharField(max_length=64, unique=True, db_index=True)
+    pdf_file = models.FileField(upload_to='transcripts/')
+    issued_by = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='issued_transcripts',
+    )
+    issued_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-issued_at']
+
+    def __str__(self):
+        return f"{self.transcript_id} - {self.student}"

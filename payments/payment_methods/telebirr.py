@@ -1,7 +1,7 @@
 # payments/payment_methods/telebirr.py
 
 from .base import BasePaymentMethod
-from ..models import PaymentTransaction
+from ..models import PaymentTransaction, payment_owner_fields
 from django.utils import timezone
 from analytics.models import SystemConfig   # ✅ ADD THIS
 
@@ -27,7 +27,7 @@ class TelebirrMethod(BasePaymentMethod):
         phone_number = kwargs.get('phone_number', '')
 
         transaction = PaymentTransaction.objects.create(
-            student=student,
+            **payment_owner_fields(student),
             tx_ref=reference,
             amount=amount,
             payment_method=self.method_id,

@@ -93,6 +93,150 @@ class StudentCourseContentTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
 
+    def test_students_only_see_courses_for_their_current_year_and_semester(self):
+        self.student.department = self.department.name
+        self.student.year = 2
+        self.student.current_semester = 4
+        self.student.save(update_fields=['department', 'year', 'current_semester'])
+        matching_course = Course.objects.create(
+            course_code='CS202',
+            title='Year 2 Semester 2',
+            department=self.department,
+            year=2,
+            semester='2',
+            is_approved=True,
+        )
+        other_semester = Course.objects.create(
+            course_code='CS201',
+            title='Year 2 Semester 1',
+            department=self.department,
+            year=2,
+            semester='1',
+            is_approved=True,
+        )
+        other_year = Course.objects.create(
+            course_code='CS301',
+            title='Year 3 Semester 2',
+            department=self.department,
+            year=3,
+            semester='2',
+            is_approved=True,
+        )
+
+        response = self.client.get('/api/courses/')
+        course_ids = [
+            course['id']
+            for course in response.data.get('results', response.data)
+        ]
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(matching_course.id, course_ids)
+        self.assertNotIn(other_semester.id, course_ids)
+        self.assertNotIn(other_year.id, course_ids)
+        self.assertNotIn(self.course.id, course_ids)
+
+    def test_department_head_course_target_is_saved_and_visible_to_matching_student(self):
+        department_head = User.objects.create_user(
+            email='department-head@example.com',
+            password='test-password',
+            full_name='Department Head',
+            role='DEPT_HEAD',
+        )
+        instructor = User.objects.create_user(
+            email='course-instructor@example.com',
+            password='test-password',
+            full_name='Course Instructor',
+            role='TEACHER',
+        )
+        self.department.head = department_head
+        self.department.save(update_fields=['head'])
+        department_head_client = APIClient()
+        department_head_client.force_authenticate(user=department_head)
+
+        response = department_head_client.post(
+            '/api/courses/',
+            {
+                'course_code': 'CS202',
+                'title': 'Year 2 Semester 2',
+                'year': 2,
+                'semester': '2',
+                'instructor': instructor.id,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['year'], 2)
+        self.assertEqual(response.data['semester'], '2')
+        self.assertEqual(response.data['department'], self.department.id)
+        self.assertTrue(response.data['is_approved'])
+
+        self.student.department = self.department.name
+        self.student.year = 2
+        self.student.current_semester = 4
+        self.student.save(update_fields=['department', 'year', 'current_semester'])
+        student_courses = self.client.get('/api/courses/').data
+        course_ids = [
+            course['id']
+            for course in student_courses.get('results', student_courses)
+        ]
+        self.assertIn(response.data['id'], course_ids)
+
+    def test_mismatched_course_level_blocks_content_and_enrollment(self):
+        future_course = Course.objects.create(
+            course_code='CS202',
+            title='Year 2 Semester 2',
+            department=self.department,
+            year=2,
+            semester='2',
+            is_approved=True,
+        )
+        Enrollment.objects.create(
+            student=self.student,
+            course=future_course,
+            status='ACTIVE',
+        )
+        material = CourseMaterial.objects.create(
+            course=future_course,
+            title='Future course file',
+        )
+        assignment = Assignment.objects.create(
+            course=future_course,
+            title='Future course assignment',
+            due_date=timezone.now() + timezone.timedelta(days=1),
+        )
+
+        course_response = self.client.get(f'/api/courses/{future_course.id}/')
+        materials_response = self.client.get(
+            f'/api/courses/student/{future_course.id}/materials/'
+        )
+        assignments_response = self.client.get(
+            f'/api/courses/student/{future_course.id}/assignments/'
+        )
+        enrollment_response = self.client.post(
+            '/api/courses/enrollments/',
+            {'course': future_course.id},
+            format='json',
+        )
+        submission_response = self.client.post(
+            f'/api/courses/student/assignments/{assignment.id}/submit/',
+            {'submission_text': 'Attempt to submit for a different year'},
+            format='json',
+        )
+
+        self.assertEqual(course_response.status_code, 404)
+        self.assertEqual(
+            materials_response.data.get('results', materials_response.data),
+            [],
+        )
+        self.assertEqual(assignments_response.data, [])
+        self.assertEqual(enrollment_response.status_code, 400)
+        self.assertEqual(submission_response.status_code, 403)
+        self.assertEqual(
+            self.client.get(f'/api/courses/materials/{material.id}/').status_code,
+            404,
+        )
+
     def test_active_enrollment_loads_course_materials_and_assignments(self):
         materials_response = self.client.get(
             f'/api/courses/student/{self.course.id}/materials/'
@@ -377,6 +521,88 @@ class StudentCourseContentTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['year'], 3)
         self.assertEqual(response.data['semester'], 5)
+
+
+class DepartmentHeadCourseEditTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.department_head = User.objects.create_user(
+            email='course-edit-head@example.com',
+            password='test-password',
+            full_name='Course Editor',
+            role='DEPT_HEAD',
+        )
+        self.department = Department.objects.create(
+            name='Course Edit Department',
+            code='CED',
+            head=self.department_head,
+        )
+        self.other_department = Department.objects.create(
+            name='Other Course Department',
+            code='OCD',
+        )
+        self.course = Course.objects.create(
+            course_code='EDIT101',
+            title='Original course',
+            department=self.department,
+        )
+        self.other_course = Course.objects.create(
+            course_code='OTHER101',
+            title='Other department course',
+            department=self.other_department,
+        )
+        self.client.force_authenticate(user=self.department_head)
+
+    def test_department_head_can_edit_course_fields(self):
+        response = self.client.patch(
+            f'/api/courses/{self.course.id}/',
+            {'title': 'Updated course', 'year': 2, 'semester': '2'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.course.refresh_from_db()
+        self.assertEqual(self.course.title, 'Updated course')
+        self.assertEqual(self.course.year, 2)
+        self.assertEqual(self.course.semester, '2')
+
+    def test_department_head_course_list_includes_edit_form_fields(self):
+        self.course.year = 2
+        self.course.semester = '2'
+        self.course.class_credit_hours = 3
+        self.course.lab_credit_hours = 1
+        self.course.save()
+
+        response = self.client.get('/api/auth/dept-head/courses/')
+        course_data = next(
+            item for item in response.data['results']
+            if item['id'] == self.course.id
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(course_data['year'], 2)
+        self.assertEqual(course_data['semester'], '2')
+        self.assertEqual(course_data['class_credit_hours'], 3)
+        self.assertEqual(course_data['lab_credit_hours'], 1)
+
+    def test_department_head_cannot_edit_or_move_another_department_course(self):
+        other_course_response = self.client.patch(
+            f'/api/courses/{self.other_course.id}/',
+            {'title': 'Unauthorized change'},
+            format='json',
+        )
+        move_course_response = self.client.patch(
+            f'/api/courses/{self.course.id}/',
+            {'department': self.other_department.id},
+            format='json',
+        )
+
+        self.assertEqual(other_course_response.status_code, 404)
+        self.assertEqual(move_course_response.status_code, 200)
+        self.course.refresh_from_db()
+        self.other_course.refresh_from_db()
+        self.assertEqual(self.course.department_id, self.department.id)
+        self.assertEqual(self.other_course.title, 'Other department course')
 
 
 class TeacherCourseGradesTests(TestCase):

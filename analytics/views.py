@@ -17,7 +17,13 @@ from rest_framework.views import APIView
 from django.db.models import Count, Sum, Avg, Q
 from django.utils import timezone
 from datetime import timedelta
-from accounts.models import User, StudentProfile, TeacherProfile, Department
+from accounts.models import (
+    User,
+    StudentProfile,
+    PendingStudentRegistration,
+    TeacherProfile,
+    Department,
+)
 from courses.models import Course, Enrollment
 from exams.models import Exam, ExamAttempt
 from payments.models import PaymentProof
@@ -712,6 +718,8 @@ class AdminDepartmentListView(APIView):
                 'head': dept.head.id if dept.head else None,
                 'head_name': dept.head.full_name if dept.head else None,
                 'established_year': dept.established_year,
+                'duration_years': dept.duration_years,
+                'semesters_per_year': dept.semesters_per_year,
                 'created_at': dept.created_at.isoformat() if hasattr(dept, 'created_at') and dept.created_at else None,
             })
         return Response(data)
@@ -727,11 +735,32 @@ class AdminDepartmentCreateView(APIView):
             description = request.data.get('description', '')
             head_id = request.data.get('head')
             established_year = request.data.get('established_year')
+            duration_years = request.data.get('duration_years')
+            semesters_per_year = request.data.get('semesters_per_year')
             
             if not name or not code:
                 return Response(
                     {'error': 'Name and code are required'}, 
                     status=status.HTTP_400_BAD_REQUEST
+                )
+
+            try:
+                duration_years = int(duration_years) if duration_years not in (None, '') else None
+                semesters_per_year = int(semesters_per_year) if semesters_per_year not in (None, '') else None
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Program duration and semesters per year must be whole numbers.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if duration_years is not None and not 1 <= duration_years <= 5:
+                return Response(
+                    {'error': 'Program duration must be between 1 and 5 years.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if semesters_per_year is not None and not 1 <= semesters_per_year <= 3:
+                return Response(
+                    {'error': 'Semesters per year must be between 1 and 3.'},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
             
             if Department.objects.filter(name=name).exists():
@@ -745,21 +774,26 @@ class AdminDepartmentCreateView(APIView):
                     {'error': 'Department with this code already exists'}, 
                     status=status.HTTP_400_BAD_REQUEST
                 )
+
+            head = None
+            if head_id not in (None, ''):
+                try:
+                    head = User.objects.get(id=head_id, role='DEPT_HEAD')
+                except (User.DoesNotExist, TypeError, ValueError):
+                    return Response(
+                        {'error': 'Select a valid department head.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
             
             department = Department.objects.create(
                 name=name,
                 code=code.upper(),
                 description=description,
-                established_year=established_year
+                established_year=established_year,
+                duration_years=duration_years,
+                semesters_per_year=semesters_per_year,
+                head=head,
             )
-            
-            if head_id:
-                try:
-                    head = User.objects.get(id=head_id, role='DEPT_HEAD')
-                    department.head = head
-                    department.save()
-                except User.DoesNotExist:
-                    pass
             
             SystemLog.objects.create(
                 user=request.user,
@@ -777,6 +811,8 @@ class AdminDepartmentCreateView(APIView):
                     'description': department.description,
                     'head_name': department.head.full_name if department.head else None,
                     'established_year': department.established_year,
+                    'duration_years': department.duration_years,
+                    'semesters_per_year': department.semesters_per_year,
                 }
             }, status=status.HTTP_201_CREATED)
             
@@ -2586,11 +2622,37 @@ class AdminDepartmentDetailView(APIView):
             department.name = request.data.get('name', department.name)
             department.code = request.data.get('code', department.code).upper()
             department.description = request.data.get('description', department.description)
-            if request.data.get('head'):
+            head_id = request.data.get('head')
+            duration_years = request.data.get('duration_years', department.duration_years)
+            semesters_per_year = request.data.get('semesters_per_year', department.semesters_per_year)
+            try:
+                duration_years = int(duration_years) if duration_years not in (None, '') else None
+                semesters_per_year = int(semesters_per_year) if semesters_per_year not in (None, '') else None
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Program duration and semesters per year must be whole numbers.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if duration_years is not None and not 1 <= duration_years <= 5:
+                return Response(
+                    {'error': 'Program duration must be between 1 and 5 years.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if semesters_per_year is not None and not 1 <= semesters_per_year <= 3:
+                return Response(
+                    {'error': 'Semesters per year must be between 1 and 3.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            department.duration_years = duration_years
+            department.semesters_per_year = semesters_per_year
+            if head_id not in (None, ''):
                 try:
-                    department.head_id = request.data.get('head')
-                except:
-                    pass
+                    department.head = User.objects.get(id=head_id, role='DEPT_HEAD')
+                except (User.DoesNotExist, TypeError, ValueError):
+                    return Response(
+                        {'error': 'Select a valid department head.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
             else:
                 department.head = None
             department.established_year = request.data.get('established_year', department.established_year)
@@ -2798,10 +2860,35 @@ class CheckStudentAccessView(APIView):
         try:
             student = StudentProfile.objects.get(user=user)
         except StudentProfile.DoesNotExist:
+            try:
+                pending_registration = PendingStudentRegistration.objects.get(user=user)
+            except PendingStudentRegistration.DoesNotExist:
+                return Response({
+                    'has_access': False,
+                    'message': 'Student profile not found.',
+                    'is_locked': False
+                })
+
+            if pending_registration.is_expired:
+                return Response({
+                    'has_access': False,
+                    'status': 'REGISTRATION_EXPIRED',
+                    'message': 'Your registration has expired. Please register again.',
+                    'is_locked': False,
+                })
+
             return Response({
-                'has_access': False,
-                'message': 'Student profile not found.',
-                'is_locked': False
+                'has_access': True,
+                'status': 'REGISTRATION_FLOW',
+                'message': (
+                    'Payment verified! Please upload your documents.'
+                    if pending_registration.payment_status == 'VERIFIED'
+                    else 'Please complete your payment to continue.'
+                ),
+                'is_locked': False,
+                'student_id': pending_registration.student_id,
+                'payment_verified': pending_registration.payment_status == 'VERIFIED',
+                'documents_verified': pending_registration.documents_verified,
             })
 
         # ✅ ============================================================

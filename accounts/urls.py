@@ -3,7 +3,11 @@
 from django.urls import path
 from . import views
 from .views import FaceEnrollmentView, FaceEnrollmentStatusView,AdminResetFaceView
-from .semester_registration import StudentSemesterRegistrationView
+from .semester_registration import (
+    RegistrarSemesterRegistrationListView,
+    RegistrarSemesterRegistrationView,
+    StudentSemesterRegistrationView,
+)
 urlpatterns = [
     # Auth endpoints
     path('register/', views.RegisterView.as_view(), name='register'),
@@ -11,6 +15,8 @@ urlpatterns = [
     path('profile/', views.UserProfileView.as_view(), name='profile'),
     path('profile/student/', views.StudentProfileView.as_view(), name='student-profile'),
     path('semester-registration/', StudentSemesterRegistrationView.as_view(), name='semester-registration'),
+    path('registrar/semester-registrations/', RegistrarSemesterRegistrationListView.as_view(), name='registrar-semester-registrations'),
+    path('registrar/semester-registrations/<int:student_id>/register/', RegistrarSemesterRegistrationView.as_view(), name='registrar-register-semester'),
     path('profile/teacher/', views.TeacherProfileView.as_view(), name='teacher-profile'),
     path('change-password/', views.ChangePasswordView.as_view(), name='change-password'),
     # Department endpoints
@@ -29,12 +35,12 @@ urlpatterns = [
     path('validate-reset-token/', views.ValidateResetTokenView.as_view(), name='validate-reset-token'),
     # Registrar endpoints
     path('registrar/students/', views.RegistrarStudentListView.as_view(), name='registrar-students'),
-    path('registrar/students/<int:student_id>/verify/', views.RegistrarStudentVerifyView.as_view(), name='registrar-verify'),
-    path('registrar/students/<int:student_id>/activate/', views.RegistrarStudentActivateView.as_view(), name='registrar-activate'),
-    path('registrar/students/<int:student_id>/generate-id/', views.RegistrarGenerateIDView.as_view(), name='registrar-generate-id'),
-    path('registrar/students/<int:student_id>/notify-document/', views.RegistrarNotifyStudentView.as_view(), name='registrar-notify'),
-    path('registrar/students/<int:student_id>/documents/', views.RegistrarStudentDocumentsView.as_view(), name='registrar-student-documents'),
-    path('registrar/documents/<str:document_type>/<int:student_id>/download/', views.RegistrarDownloadDocumentView.as_view(), name='registrar-download-document'),
+    path('registrar/students/<str:student_id>/verify/', views.RegistrarStudentVerifyView.as_view(), name='registrar-verify'),
+    path('registrar/students/<str:student_id>/activate/', views.RegistrarStudentActivateView.as_view(), name='registrar-activate'),
+    path('registrar/students/<str:student_id>/generate-id/', views.RegistrarGenerateIDView.as_view(), name='registrar-generate-id'),
+    path('registrar/students/<str:student_id>/notify-document/', views.RegistrarNotifyStudentView.as_view(), name='registrar-notify'),
+    path('registrar/students/<str:student_id>/documents/', views.RegistrarStudentDocumentsView.as_view(), name='registrar-student-documents'),
+    path('registrar/documents/<str:document_type>/<str:student_id>/download/', views.RegistrarDownloadDocumentView.as_view(), name='registrar-download-document'),
     
     # Registrar Configuration
     path('registrar/config/', views.RegistrationConfigView.as_view(), name='registrar-config'),

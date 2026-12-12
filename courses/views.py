@@ -34,6 +34,30 @@ import logging
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def get_student_course_level(student):
+    registration = student.semester_registrations.first()
+    if registration:
+        return registration.year_of_study, registration.semester
+
+    department = Department.objects.filter(name__iexact=student.department).first()
+    semesters_per_year = max(department.semesters_per_year if department and department.semesters_per_year else 2, 1)
+    current_semester = max(student.current_semester or 1, 1)
+    if current_semester > semesters_per_year:
+        year = (current_semester - 1) // semesters_per_year + 1
+        semester = (current_semester - 1) % semesters_per_year + 1
+    else:
+        year = student.year
+        semester = current_semester
+    return year, str(semester)
+
+
+def course_matches_student_level(student, course):
+    year, semester = get_student_course_level(student)
+    return course.year == year and str(course.semester) == str(semester)
+
+
 class CourseListView(generics.ListCreateAPIView):
     serializer_class = CourseSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -49,7 +73,11 @@ class CourseListView(generics.ListCreateAPIView):
                     student=student,
                     status__in=COURSE_ACCESS_ENROLLMENT_STATUSES
                 ).values_list('course_id', flat=True)
+                year, semester = get_student_course_level(student)
                 queryset = queryset.filter(
+                    year=year,
+                    semester=semester,
+                ).filter(
                     Q(pk__in=active_enrollments)
                     | Q(is_approved=True, department__name=student.department)
                 )
@@ -98,8 +126,12 @@ class CourseListView(generics.ListCreateAPIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        # Save with the specific instructor ID selected by Dept Head
-        serializer.save(instructor_id=instructor_id)
+        # Save with the specific instructor ID selected by Dept Head.
+        course = serializer.save(instructor_id=instructor_id)
+        if request.user.role in ['DEPT_HEAD', 'ADMIN']:
+            course.is_approved = True
+            course.approved_by = request.user
+            course.save(update_fields=['is_approved', 'approved_by'])
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -116,13 +148,42 @@ class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
                     student=student,
                     status__in=COURSE_ACCESS_ENROLLMENT_STATUSES
                 ).values_list('course_id', flat=True)
+                year, semester = get_student_course_level(student)
                 return Course.objects.filter(
+                    year=year,
+                    semester=semester,
+                ).filter(
                     Q(pk__in=active_enrollments)
                     | Q(is_approved=True, department__name=student.department)
                 ).distinct()
             except StudentProfile.DoesNotExist:
                 return Course.objects.none()
+        if user.role == 'DEPT_HEAD':
+            department = Department.objects.filter(head=user).first()
+            return Course.objects.filter(department=department) if department else Course.objects.none()
         return Course.objects.all()
+
+    def update(self, request, *args, **kwargs):
+        course = self.get_object()
+        if request.user.role == 'DEPT_HEAD':
+            department_id = Department.objects.filter(head=request.user).values_list('id', flat=True).first()
+            if course.department_id != department_id:
+                return Response(
+                    {'error': 'You can only edit courses in your department'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        elif request.user.role == 'TEACHER':
+            if course.instructor_id != request.user.id:
+                return Response({'error': 'You can only edit your own courses'}, status=status.HTTP_403_FORBIDDEN)
+        elif request.user.role != 'ADMIN':
+            return Response({'error': 'You do not have permission to edit courses'}, status=status.HTTP_403_FORBIDDEN)
+        return super().update(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        if self.request.user.role == 'DEPT_HEAD':
+            serializer.save(department=serializer.instance.department)
+        else:
+            serializer.save()
     
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -285,9 +346,12 @@ class CourseMaterialView(generics.ListCreateAPIView):
         if user.role == 'STUDENT':
             try:
                 student = StudentProfile.objects.get(user=user)
+                year, semester = get_student_course_level(student)
                 if Enrollment.objects.filter(
                     student=student,
                     course_id=course_id,
+                    course__year=year,
+                    course__semester=semester,
                     status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
                 ).exists():
                     return CourseMaterial.objects.filter(course_id=course_id, is_visible=True)
@@ -390,9 +454,12 @@ class CourseMaterialDetailView(generics.RetrieveDestroyAPIView):
                 student = StudentProfile.objects.get(user=user)
             except StudentProfile.DoesNotExist:
                 return CourseMaterial.objects.none()
+            year, semester = get_student_course_level(student)
             return CourseMaterial.objects.filter(
                 course__enrollments__student=student,
                 course__enrollments__status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
+                course__year=year,
+                course__semester=semester,
                 is_visible=True,
             ).distinct()
         return CourseMaterial.objects.none()
@@ -443,7 +510,16 @@ class EnrollmentView(generics.ListCreateAPIView):
     def get_queryset(self):
         user = self.request.user
         if user.role == 'STUDENT':
-            return Enrollment.objects.filter(student__user=user)
+            try:
+                student = StudentProfile.objects.get(user=user)
+            except StudentProfile.DoesNotExist:
+                return Enrollment.objects.none()
+            year, semester = get_student_course_level(student)
+            return Enrollment.objects.filter(
+                student=student,
+                course__year=year,
+                course__semester=semester,
+            )
         elif user.role == 'TEACHER':
             return Enrollment.objects.filter(course__instructor=user)
         elif user.role == 'REGISTRAR':
@@ -475,6 +551,12 @@ class EnrollmentView(generics.ListCreateAPIView):
             course = Course.objects.get(id=course_id)
         except (Course.DoesNotExist, TypeError, ValueError):
             return Response({'error': 'Course not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not course_matches_student_level(student, course):
+            return Response(
+                {'error': 'You can only enroll in courses for your current year and semester.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         existing_enrollment = Enrollment.objects.filter(
             student=student,
@@ -611,10 +693,13 @@ class DeptCourseListView(generics.ListCreateAPIView):
         if user.role == 'STUDENT':
             try:
                 student = StudentProfile.objects.get(user=user)
+                year, semester = get_student_course_level(student)
                 if student.is_enrolled:
                     queryset = queryset.filter(
                         department__name=student.department,
-                        is_approved=True
+                        is_approved=True,
+                        year=year,
+                        semester=semester,
                     )
                 else:
                     return Course.objects.none()
@@ -662,7 +747,11 @@ class DeptCourseListView(generics.ListCreateAPIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        serializer.save(instructor_id=instructor_id)
+        course = serializer.save(instructor_id=instructor_id)
+        if request.user.role in ['DEPT_HEAD', 'ADMIN']:
+            course.is_approved = True
+            course.approved_by = request.user
+            course.save(update_fields=['is_approved', 'approved_by'])
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 class StartLiveClassView(APIView):
@@ -746,9 +835,12 @@ class AssignmentListView(generics.ListCreateAPIView):
         if user.role == 'STUDENT':
             try:
                 student = StudentProfile.objects.get(user=user)
+                year, semester = get_student_course_level(student)
                 if Enrollment.objects.filter(
                     student=student,
                     course_id=course_id,
+                    course__year=year,
+                    course__semester=semester,
                     status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
                 ).exists():
                     return Assignment.objects.filter(course_id=course_id, is_visible=True)
@@ -826,10 +918,13 @@ class AssignmentDetailView(generics.RetrieveUpdateDestroyAPIView):
                 student = StudentProfile.objects.get(user=self.request.user)
             except StudentProfile.DoesNotExist:
                 return Assignment.objects.none()
+            year, semester = get_student_course_level(student)
             return queryset.filter(
                 is_visible=True,
                 course__enrollments__student=student,
                 course__enrollments__status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
+                course__year=year,
+                course__semester=semester,
             ).distinct()
         return queryset
 
@@ -1056,9 +1151,12 @@ class StudentCourseMaterialsView(generics.ListAPIView):
         
         try:
             student = StudentProfile.objects.get(user=user)
+            year, semester = get_student_course_level(student)
             if Enrollment.objects.filter(
                 student=student,
                 course_id=course_id,
+                course__year=year,
+                course__semester=semester,
                 status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
             ).exists():
                 return CourseMaterial.objects.filter(course_id=course_id, is_visible=True)
@@ -1081,9 +1179,12 @@ class StudentCourseAssignmentsView(generics.ListAPIView):
         
         try:
             student = StudentProfile.objects.get(user=user)
+            year, semester = get_student_course_level(student)
             if Enrollment.objects.filter(
                 student=student, 
                 course_id=course_id, 
+                course__year=year,
+                course__semester=semester,
                 status__in=COURSE_ACCESS_ENROLLMENT_STATUSES
             ).exists():
                 return Assignment.objects.filter(
@@ -1150,6 +1251,12 @@ class StudentAssignmentSubmissionView(generics.CreateAPIView):
         except StudentProfile.DoesNotExist:
             return Response({'error': 'Student profile not found'}, status=status.HTTP_404_NOT_FOUND)
         
+        if not course_matches_student_level(student, assignment.course):
+            return Response(
+                {'error': 'You can only submit work for courses in your current year and semester.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         if not Enrollment.objects.filter(student=student, course=assignment.course, status='ACTIVE').exists():
             return Response({'error': 'You are not enrolled in this course'}, status=status.HTTP_403_FORBIDDEN)
         
@@ -1589,13 +1696,14 @@ class CourseAIChatView(APIView):
                 )
         else:
             student = StudentProfile.objects.filter(user=user).first()
-            enrolled = student and Enrollment.objects.filter(
+            matches_level = student and course_matches_student_level(student, course)
+            enrolled = matches_level and Enrollment.objects.filter(
                 student=student,
                 course=course,
                 status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
             ).exists()
             approved_course = (
-                student
+                matches_level
                 and course.is_approved
                 and course.department_id
                 and course.department.name == student.department

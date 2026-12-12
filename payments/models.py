@@ -3,6 +3,17 @@
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
+from accounts.models import PendingStudentRegistration
+
+
+def payment_owner_fields(student_record):
+    if isinstance(student_record, PendingStudentRegistration):
+        return {'pending_registration': student_record}
+    return {'student': student_record}
+
+
+def get_payment_owner(payment_record):
+    return payment_record.pending_registration or payment_record.student
 
 class PaymentProof(models.Model):
     STATUS_CHOICES = [
@@ -21,7 +32,20 @@ class PaymentProof(models.Model):
         ('ROLLBACK', 'Rollback - Refund'),
     ]
     
-    student = models.ForeignKey('accounts.StudentProfile', on_delete=models.CASCADE, related_name='payment_proofs')
+    student = models.ForeignKey(
+        'accounts.StudentProfile',
+        on_delete=models.CASCADE,
+        related_name='payment_proofs',
+        null=True,
+        blank=True,
+    )
+    pending_registration = models.ForeignKey(
+        'accounts.PendingStudentRegistration',
+        on_delete=models.CASCADE,
+        related_name='payment_proofs',
+        null=True,
+        blank=True,
+    )
     payment_type = models.CharField(max_length=20, choices=PAYMENT_TYPE_CHOICES, default='SEMESTER')
     amount = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     bank_name = models.CharField(max_length=100, blank=True, default='')
@@ -49,7 +73,8 @@ class PaymentProof(models.Model):
         ordering = ['-uploaded_at']
     
     def __str__(self):
-        return f"{self.student.user.full_name} - {self.transaction_id}"
+        owner = get_payment_owner(self)
+        return f"{owner.user.full_name} - {self.transaction_id}"
     
     def rollback(self, user, reason='Payment rolled back', notes=''):
         """Rollback this payment"""
@@ -61,7 +86,8 @@ class PaymentProof(models.Model):
         
         # Store original status
         self.original_status = self.status
-        self.original_payment_status = self.student.payment_status
+        student_record = get_payment_owner(self)
+        self.original_payment_status = student_record.payment_status
         
         # Update payment
         self.status = 'ROLLED_BACK'
@@ -72,16 +98,16 @@ class PaymentProof(models.Model):
         self.rollback_notes = notes
         
         # Update student payment status
-        if self.student.payment_status == 'VERIFIED':
-            self.student.payment_status = 'PENDING'
-            self.student.save()
+        if student_record.payment_status == 'VERIFIED':
+            student_record.payment_status = 'PENDING'
+            student_record.save()
         
         self.save()
         
         # Create rollback record
         PaymentRollback.objects.create(
             payment=self,
-            student=self.student,
+            **payment_owner_fields(student_record),
             rolled_by=user,
             reason=reason,
             amount=self.amount,
@@ -107,8 +133,9 @@ class PaymentProof(models.Model):
         
         # Restore student payment status
         if self.original_payment_status:
-            self.student.payment_status = self.original_payment_status
-            self.student.save()
+            student_record = get_payment_owner(self)
+            student_record.payment_status = self.original_payment_status
+            student_record.save()
         
         self.save()
         
@@ -126,7 +153,20 @@ class PaymentRollback(models.Model):
     ]
     
     payment = models.ForeignKey(PaymentProof, on_delete=models.CASCADE, related_name='rollbacks')
-    student = models.ForeignKey('accounts.StudentProfile', on_delete=models.CASCADE, related_name='payment_rollbacks')
+    student = models.ForeignKey(
+        'accounts.StudentProfile',
+        on_delete=models.CASCADE,
+        related_name='payment_rollbacks',
+        null=True,
+        blank=True,
+    )
+    pending_registration = models.ForeignKey(
+        'accounts.PendingStudentRegistration',
+        on_delete=models.CASCADE,
+        related_name='payment_rollbacks',
+        null=True,
+        blank=True,
+    )
     rolled_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='initiated_rollbacks')
     reason = models.TextField()
     amount = models.DecimalField(max_digits=10, decimal_places=2)
@@ -153,7 +193,20 @@ class PaymentTransaction(models.Model):
         ('REFUNDED', 'Refunded'),
     ]
     
-    student = models.ForeignKey('accounts.StudentProfile', on_delete=models.CASCADE, related_name='payment_transactions')
+    student = models.ForeignKey(
+        'accounts.StudentProfile',
+        on_delete=models.CASCADE,
+        related_name='payment_transactions',
+        null=True,
+        blank=True,
+    )
+    pending_registration = models.ForeignKey(
+        'accounts.PendingStudentRegistration',
+        on_delete=models.CASCADE,
+        related_name='payment_transactions',
+        null=True,
+        blank=True,
+    )
     tx_ref = models.CharField(max_length=100, unique=True)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     payment_method = models.CharField(max_length=50)
@@ -167,6 +220,10 @@ class PaymentTransaction(models.Model):
     
     def __str__(self):
         return f"{self.tx_ref} - {self.status}"
+
+    @property
+    def student_record(self):
+        return self.pending_registration or self.student
 
 
 class Invoice(models.Model):

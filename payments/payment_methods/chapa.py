@@ -3,7 +3,7 @@
 # Real API integration with proper error handling, timeouts, and DB updates
 
 from .base import BasePaymentMethod
-from ..models import PaymentTransaction, PaymentProof
+from ..models import PaymentTransaction, PaymentProof, payment_owner_fields
 from django.conf import settings
 from django.utils import timezone
 import requests
@@ -112,13 +112,18 @@ class ChapaMethod(BasePaymentMethod):
                     }
 
                 transaction = PaymentTransaction.objects.create(
-                    student=student,
+                    **payment_owner_fields(student),
                     tx_ref=reference,
                     amount=amount,
                     payment_method=self.method_id,
                     status='PENDING',
                     created_at=timezone.now(),
-                    response_data=data.get('data', {})
+                    response_data={
+                        **data.get('data', {}),
+                        'payment_type': kwargs.get('payment_type', 'SEMESTER'),
+                        'semester': kwargs.get('semester', ''),
+                        'academic_year': kwargs.get('academic_year', ''),
+                    },
                 )
 
                 logger.info(f"✅ Chapa transaction created: {reference}")
@@ -254,7 +259,7 @@ class ChapaMethod(BasePaymentMethod):
                 logger.info(f"♻️ Already verified: {transaction_id}")
                 return {'success': True, 'status': 'PAID', 'message': 'Already verified'}
 
-            student = transaction.student
+            student = transaction.student_record
 
             # 1. Update transaction
             transaction.status = 'PAID'
@@ -265,17 +270,19 @@ class ChapaMethod(BasePaymentMethod):
             }
             transaction.save()
 
-            # 2. Create PaymentProof (only if not already created)
+            # Gateway confirmation records the payment; Finance still approves it.
+            payment_details = transaction.response_data or {}
             proof, created = PaymentProof.objects.get_or_create(
                 transaction_id=transaction_id,
                 defaults={
-                    'student': student,
+                    **payment_owner_fields(student),
                     'amount': transaction.amount,
                     'bank_name': 'Chapa',
                     'transaction_date': timezone.now().date(),
-                    'status': 'VERIFIED',
-                    'verified_at': timezone.now(),
-                    'payment_type': 'SEMESTER',
+                    'status': 'PENDING',
+                    'payment_type': payment_details.get('payment_type', 'SEMESTER'),
+                    'semester': payment_details.get('semester') or None,
+                    'academic_year': payment_details.get('academic_year') or None,
                     'receipt_image': None,
                 }
             )
@@ -284,27 +291,27 @@ class ChapaMethod(BasePaymentMethod):
             else:
                 logger.info(f"♻️ PaymentProof already exists for {transaction_id}")
 
-            # 3. Update student payment status
-            if student.payment_status != 'VERIFIED':
-                student.payment_status = 'VERIFIED'
-                student.save(update_fields=['payment_status'])
-                logger.info(f"✅ Student {student.user.email} → payment_status = VERIFIED")
-
-            # 4. Notify Finance + student
+            # Finance approval, not gateway confirmation, marks the semester payment verified.
             try:
                 from notifications.utils import send_notification
                 send_notification(
                     recipient_user=student.user,
-                    title='✅ Payment Successful',
-                    message=f'Your Chapa payment of ETB {transaction.amount} has been confirmed.',
-                    notification_type='PAYMENT_VERIFIED',
+                    title='Chapa Payment Received - Awaiting Finance Review',
+                    message=(
+                        f'Chapa confirmed your payment of ETB {transaction.amount}. '
+                        'Finance will review it and notify you when it is verified.'
+                    ),
+                    notification_type='PAYMENT_PENDING',
                     link='/dashboard'
                 )
                 send_notification(
-                    recipient_roles=['FINANCE'],
-                    title='💳 Chapa Payment Received',
-                    message=f'{student.user.full_name} paid ETB {transaction.amount} via Chapa.',
-                    notification_type='PAYMENT_VERIFIED',
+                    recipient_roles=['FINANCE', 'ADMIN'],
+                    title='Chapa Payment Ready for Finance Review',
+                    message=(
+                        f'{student.user.full_name} paid ETB {transaction.amount} via Chapa. '
+                        'Please verify the payment in the Finance dashboard.'
+                    ),
+                    notification_type='PAYMENT_PENDING',
                     link='/finance/dashboard'
                 )
             except Exception as e:
@@ -313,7 +320,7 @@ class ChapaMethod(BasePaymentMethod):
             return {
                 'success': True,
                 'status': 'PAID',
-                'message': 'Payment verified successfully',
+                'message': 'Chapa confirmed payment; it is awaiting Finance verification.',
                 'amount': float(transaction.amount),
                 'reference': transaction_id
             }

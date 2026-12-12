@@ -1,11 +1,14 @@
 from unittest.mock import Mock, patch
+from datetime import timedelta
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounts.models import StudentProfile, User
+from accounts.models import PendingStudentRegistration, StudentProfile, User
 from courses.models import Course, Enrollment
+from notifications.models import Notification
 from payments.models import PaymentProof, PaymentTransaction
 from payments.views import payment_submission_block_reason
 from payments.payment_methods.chapa import ChapaMethod
@@ -190,16 +193,126 @@ class PaymentSubmissionEligibilityTests(TestCase):
         payment_method.initialize_payment.assert_called_once()
 
 
+class PendingStudentPaymentTests(TestCase):
+    def test_expired_pending_student_cannot_submit_payment(self):
+        student_user = User.objects.create_user(
+            email='expired-payment@example.com',
+            password='test-password',
+            full_name='Expired Payment Student',
+            role='STUDENT',
+        )
+        pending_student = PendingStudentRegistration.objects.create(
+            user=student_user,
+            expires_at=timezone.now() - timedelta(seconds=1),
+        )
+
+        self.assertIn(
+            'expired',
+            payment_submission_block_reason(pending_student).lower(),
+        )
+
+    def test_finance_can_verify_pending_students_payment_without_creating_profile(self):
+        student_user = User.objects.create_user(
+            email='pending-payment@example.com',
+            password='test-password',
+            full_name='Pending Payment Student',
+            role='STUDENT',
+        )
+        pending_student = PendingStudentRegistration.objects.create(user=student_user)
+        payment = PaymentProof.objects.create(
+            pending_registration=pending_student,
+            transaction_id='pending-payment-verification',
+            transaction_date='2026-01-01',
+            amount=100,
+        )
+        finance_user = User.objects.create_user(
+            email='pending-payment-finance@example.com',
+            password='test-password',
+            full_name='Finance User',
+            role='FINANCE',
+        )
+        client = APIClient()
+        client.force_authenticate(finance_user)
+
+        with patch('payments.views.send_notification'):
+            response = client.post(
+                f'/api/payments/proofs/{payment.pk}/verify/',
+                {'action': 'approve'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, 200)
+        pending_student.refresh_from_db()
+        payment.refresh_from_db()
+        self.assertEqual(pending_student.payment_status, 'VERIFIED')
+        self.assertEqual(payment.pending_registration_id, pending_student.pk)
+        self.assertIsNone(payment.student_id)
+        self.assertFalse(StudentProfile.objects.filter(user=student_user).exists())
+
+
+class FinanceSemesterPaymentVerificationTests(TestCase):
+    def test_verified_returning_student_payment_notifies_student_and_registrar(self):
+        student_user = User.objects.create_user(
+            email='returning-student@example.com',
+            password='test-password',
+            full_name='Returning Student',
+            role='STUDENT',
+        )
+        student = StudentProfile.objects.create(user=student_user, is_enrolled=True)
+        finance_user = User.objects.create_user(
+            email='semester-finance@example.com',
+            password='test-password',
+            full_name='Finance Officer',
+            role='FINANCE',
+        )
+        User.objects.create_user(
+            email='semester-registrar@example.com',
+            password='test-password',
+            full_name='Semester Registrar',
+            role='REGISTRAR',
+        )
+        payment = PaymentProof.objects.create(
+            student=student,
+            transaction_id='returning-semester-payment',
+            transaction_date='2026-01-01',
+            payment_type='SEMESTER',
+            semester='2',
+            academic_year='2026/2027',
+            status='PENDING',
+        )
+        client = APIClient()
+        client.force_authenticate(finance_user)
+
+        response = client.post(
+            f'/api/payments/proofs/{payment.id}/verify/',
+            {'action': 'approve'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'VERIFIED')
+        self.assertTrue(Notification.objects.filter(
+            recipient=student_user,
+            title='Payment Verified - Awaiting Registration',
+        ).exists())
+        self.assertTrue(Notification.objects.filter(
+            recipient__role='REGISTRAR',
+            title='Student Payment Verified - Registration Required',
+        ).exists())
+
+
 class ChapaPaymentRetryTests(TestCase):
     def setUp(self):
         user = User.objects.create_user(
             email='chapa-retry@example.com',
             password='test-password',
             full_name='Chapa Retry Student',
+            role='STUDENT',
         )
-        student = StudentProfile.objects.create(user=user)
+        self.student = StudentProfile.objects.create(user=user)
         self.transaction = PaymentTransaction.objects.create(
-            student=student,
+            student=self.student,
             tx_ref='chapa-failed-payment',
             amount=100,
             payment_method='chapa',
@@ -226,3 +339,29 @@ class ChapaPaymentRetryTests(TestCase):
             self.transaction.response_data['checkout_url'],
             'https://example.test/checkout',
         )
+
+    @patch('payments.payment_methods.chapa.requests.get')
+    def test_chapa_confirmation_creates_pending_proof_for_finance_review(self, get):
+        self.transaction.response_data.update({
+            'payment_type': 'SEMESTER',
+            'semester': '2',
+            'academic_year': '2026/2027',
+        })
+        self.transaction.save(update_fields=['response_data'])
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {
+            'status': 'success',
+            'data': {'status': 'success'},
+        }
+        get.return_value = response
+
+        result = ChapaMethod().verify_payment(self.transaction.tx_ref)
+
+        self.assertTrue(result['success'])
+        proof = PaymentProof.objects.get(transaction_id=self.transaction.tx_ref)
+        self.assertEqual(proof.status, 'PENDING')
+        self.assertEqual(proof.payment_type, 'SEMESTER')
+        self.assertEqual(proof.semester, '2')
+        self.assertEqual(proof.academic_year, '2026/2027')
+        self.assertNotEqual(self.student.payment_status, 'VERIFIED')

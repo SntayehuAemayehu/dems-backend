@@ -7,6 +7,7 @@ from django.utils import timezone
 from datetime import timedelta
 import random
 import datetime
+from decimal import Decimal, InvalidOperation
 #new
 from django.core.cache import cache
 from django.contrib.sessions.models import Session
@@ -36,7 +37,17 @@ from django.utils import timezone
 from django.utils.crypto import get_random_string
 from django.core.mail import send_mail
 from django.conf import settings
-from .models import User, StudentProfile, TeacherProfile, Department, RegistrationConfig, PasswordResetOTP
+from django.db import transaction
+from .models import (
+    User,
+    StudentProfile,
+    PendingStudentRegistration,
+    TeacherProfile,
+    Department,
+    RegistrationConfig,
+    PasswordResetOTP,
+    get_student_record_for_user,
+)
 from .serializers import (
     UserSerializer, 
     RegisterSerializer, 
@@ -54,6 +65,82 @@ import logging
 from datetime import timedelta
 
 logger = logging.getLogger(__name__)
+
+
+def get_student_record_by_api_id(student_id, for_update=False):
+    identifier = int(student_id)
+    model = PendingStudentRegistration if identifier < 0 else StudentProfile
+    queryset = model.objects
+    if for_update:
+        queryset = queryset.select_for_update()
+    return queryset.get(pk=abs(identifier))
+
+
+def student_id_in_use(student_id, current_record=None):
+    profile_matches = StudentProfile.objects.filter(student_id=student_id)
+    pending_matches = PendingStudentRegistration.objects.filter(student_id=student_id)
+    if isinstance(current_record, StudentProfile):
+        profile_matches = profile_matches.exclude(pk=current_record.pk)
+    if isinstance(current_record, PendingStudentRegistration):
+        pending_matches = pending_matches.exclude(pk=current_record.pk)
+    return profile_matches.exists() or pending_matches.exists()
+
+
+def promote_pending_student(registration, activated_by):
+    activated_at = timezone.now()
+    student = StudentProfile.objects.create(
+        user=registration.user,
+        student_id=registration.student_id,
+        national_id_number=registration.national_id_number,
+        date_of_birth=registration.date_of_birth,
+        gender=registration.gender,
+        address=registration.address,
+        enrollment_date=registration.enrollment_date,
+        year=registration.year,
+        current_semester=registration.current_semester,
+        department=registration.department,
+        program=registration.program,
+        cgpa=registration.cgpa,
+        total_credits=registration.total_credits,
+        payment_status=registration.payment_status,
+        documents_verified=registration.documents_verified,
+        is_enrolled=True,
+        leaderboard_visible=registration.leaderboard_visible,
+        registration_type=registration.registration_type,
+        grade_8_certificate=registration.grade_8_certificate,
+        grade_12_certificate=registration.grade_12_certificate,
+        transcript=registration.transcript,
+        other_documents=registration.other_documents,
+        registration_document=registration.registration_document,
+        documents_submitted=registration.documents_submitted,
+        documents_status=registration.documents_status,
+        documents_rejection_reason=registration.documents_rejection_reason,
+        documents_verified_at=registration.documents_verified_at,
+        registration_complete=True,
+        registration_year=registration.registration_year,
+        registration_semester=registration.registration_semester,
+        registration_deadline=registration.registration_deadline,
+        activated_at=activated_at,
+        activated_by=activated_by,
+    )
+
+    from payments.models import PaymentProof, PaymentRollback, PaymentTransaction
+
+    PaymentProof.objects.filter(pending_registration=registration).update(
+        student=student,
+        pending_registration=None,
+    )
+    PaymentTransaction.objects.filter(pending_registration=registration).update(
+        student=student,
+        pending_registration=None,
+    )
+    PaymentRollback.objects.filter(pending_registration=registration).update(
+        student=student,
+        pending_registration=None,
+    )
+    registration.delete()
+    return student
+
 
 # ============= PASSWORD RESET TOKEN STORAGE =============
 # ============= PASSWORD RESET TOKEN STORAGE =============
@@ -230,8 +317,8 @@ class RegisterView(generics.CreateAPIView):
         refresh = RefreshToken.for_user(user)
         
         if user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
+            student = get_student_record_for_user(user)
+            if student is not None:
                 send_notification(
                     recipient_roles=['REGISTRAR'],
                     title='📝 New Student Registration',
@@ -239,8 +326,6 @@ class RegisterView(generics.CreateAPIView):
                     notification_type='SYSTEM_ALERT',
                     link='/registrar/dashboard'
                 )
-            except StudentProfile.DoesNotExist:
-                pass
         
         return Response({
             'user': UserSerializer(user).data,
@@ -477,12 +562,7 @@ class StudentProfileView(generics.RetrieveUpdateAPIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get_object(self):
-        try:
-            student, created = StudentProfile.objects.get_or_create(user=self.request.user)
-            return student
-        except Exception as e:
-            logger.error(f"Error getting student profile: {e}")
-            return None
+        return get_student_record_for_user(self.request.user)
     
     def patch(self, request, *args, **kwargs):
         student = self.get_object()
@@ -779,16 +859,57 @@ class RegistrarStudentListView(generics.ListAPIView):
     
     def list(self, request, *args, **kwargs):
         queryset = self.get_queryset()
-        serializer = self.get_serializer(queryset, many=True)
-        
-        total = queryset.count()
-        documents_uploaded = queryset.filter(documents_submitted=True).count()
-        documents_verified = queryset.filter(documents_verified=True).count()
-        activated = queryset.filter(is_enrolled=True).count()
-        pending_upload = queryset.filter(documents_submitted=False).count()
+        pending_queryset = PendingStudentRegistration.objects.none()
+        if request.user.role in ['REGISTRAR', 'ADMIN']:
+            pending_queryset = PendingStudentRegistration.objects.select_related('user').filter(
+                is_enrolled=False,
+            )
+            department_filter = request.query_params.get('department')
+            if department_filter:
+                pending_queryset = pending_queryset.filter(department=department_filter)
+            doc_status = request.query_params.get('doc_status')
+            if doc_status == 'uploaded':
+                pending_queryset = pending_queryset.filter(documents_submitted=True)
+            elif doc_status == 'verified':
+                pending_queryset = pending_queryset.filter(documents_verified=True)
+            elif doc_status == 'pending':
+                pending_queryset = pending_queryset.filter(documents_submitted=False)
+            if request.query_params.get('enrollment_status') == 'activated':
+                pending_queryset = pending_queryset.none()
+
+        results = []
+        for student in queryset:
+            data = dict(StudentProfileSerializer(
+                student,
+                context=self.get_serializer_context(),
+            ).data)
+            data['is_pending_registration'] = False
+            results.append(data)
+        for pending in pending_queryset:
+            data = dict(StudentProfileSerializer(
+                pending,
+                context=self.get_serializer_context(),
+            ).data)
+            data['id'] = -pending.id
+            data['is_pending_registration'] = True
+            data['registration_expires_at'] = pending.expires_at.isoformat()
+            results.append(data)
+
+        total = len(results)
+        documents_uploaded = sum(bool(student['documents_submitted']) for student in results)
+        documents_verified = sum(bool(student['documents_verified']) for student in results)
+        activated = sum(bool(student['is_enrolled']) for student in results)
+        pending_upload = sum(not student['documents_submitted'] for student in results)
+        ready_for_activation = sum(
+            student['documents_verified']
+            and student['payment_status'] == 'VERIFIED'
+            and bool(student['student_id'])
+            and not student['is_enrolled']
+            for student in results
+        )
         
         return Response({
-            'results': serializer.data,
+            'results': results,
             'count': total,
             'stats': {
                 'total': total,
@@ -796,10 +917,7 @@ class RegistrarStudentListView(generics.ListAPIView):
                 'documents_verified': documents_verified,
                 'activated': activated,
                 'pending_upload': pending_upload,
-                'ready_for_activation': queryset.filter(
-                    documents_verified=True, 
-                    is_enrolled=False
-                ).count()
+                'ready_for_activation': ready_for_activation,
             }
         })
 
@@ -816,9 +934,15 @@ class RegistrarStudentVerifyView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if isinstance(student, PendingStudentRegistration) and student.is_expired:
+            return Response(
+                {'error': 'This registration expired after 3 days. The student must register again.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         if student.payment_status != 'VERIFIED':
             return Response(
@@ -834,6 +958,20 @@ class RegistrarStudentVerifyView(APIView):
         if action == 'reject' and not reason:
             return Response(
                 {'error': 'A rejection reason is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        required_document_fields = (
+            ('registration_document',)
+            if student.registration_type != 'FRESH'
+            else ('grade_8_certificate', 'grade_12_certificate', 'transcript')
+        )
+        if not student.documents_submitted or any(
+            not getattr(student, field).name
+            for field in required_document_fields
+        ):
+            return Response(
+                {'error': 'The student must upload all required documents before review'},
                 status=status.HTTP_400_BAD_REQUEST
             )
         
@@ -903,9 +1041,18 @@ class RegistrarStudentActivateView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if (
+            isinstance(student, PendingStudentRegistration)
+            and student.is_expired
+        ):
+            return Response(
+                {'error': 'This registration expired after 3 days. The student must register again.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         if student.payment_status != 'VERIFIED':
             return Response({'error': 'Payment not verified. Finance must verify payment first.'}, 
@@ -923,13 +1070,17 @@ class RegistrarStudentActivateView(APIView):
             return Response({'error': 'Student account is already activated'}, 
                           status=status.HTTP_400_BAD_REQUEST)
         
-        student.is_enrolled = True
-        student.registration_complete = True
-        student.activated_at = timezone.now()
-        student.activated_by = request.user
-        student.save()
-        student.user.is_active = True
-        student.user.save()
+        with transaction.atomic():
+            if isinstance(student, PendingStudentRegistration):
+                student = promote_pending_student(student, request.user)
+            else:
+                student.is_enrolled = True
+                student.registration_complete = True
+                student.activated_at = timezone.now()
+                student.activated_by = request.user
+                student.save()
+            student.user.is_active = True
+            student.user.save(update_fields=['is_active'])
         
         send_notification(
             recipient_user=student.user,
@@ -989,8 +1140,8 @@ class RegistrarGenerateIDView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
         
         if student.payment_status != 'VERIFIED':
@@ -1048,9 +1199,15 @@ class RegistrarNotifyStudentView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if isinstance(student, PendingStudentRegistration) and student.is_expired:
+            return Response(
+                {'error': 'This registration expired after 3 days. The student must register again.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         if student.payment_status != 'VERIFIED':
             return Response(
@@ -1122,8 +1279,8 @@ class RegistrarStudentDocumentsView(APIView):
             )
 
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response(
                 {'error': 'Student not found'},
                 status=status.HTTP_404_NOT_FOUND
@@ -1133,6 +1290,9 @@ class RegistrarStudentDocumentsView(APIView):
             documents = {
                 'student_name': student.user.full_name,
                 'student_id': student.student_id or '',
+                'national_id_number': student.national_id_number or '',
+                'cgpa': str(student.cgpa),
+                'registration_type': student.registration_type,
                 'department': student.department or '',
                 'documents_submitted': bool(student.documents_submitted),
                 'documents_verified': bool(student.documents_verified),
@@ -1146,6 +1306,7 @@ class RegistrarStudentDocumentsView(APIView):
             }
 
             doc_fields = [
+                ('registration_document', 'Supporting Documents PDF'),
                 ('grade_8_certificate', 'Grade 8 Certificate'),
                 ('grade_12_certificate', 'Grade 12 Certificate'),
                 ('transcript', 'Transcript'),
@@ -1185,7 +1346,7 @@ class RegistrarDownloadDocumentView(APIView):
     """Registrar / Admin / Dept Head: view or download a student document."""
     permission_classes = [permissions.IsAuthenticated]
 
-    VALID = ['grade_8_certificate', 'grade_12_certificate', 'transcript', 'other_documents']
+    VALID = ['registration_document', 'grade_8_certificate', 'grade_12_certificate', 'transcript', 'other_documents']
     TYPES = {'.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg',
              '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp'}
 
@@ -1195,8 +1356,8 @@ class RegistrarDownloadDocumentView(APIView):
         if document_type not in self.VALID:
             return Response({'error': 'Invalid document type'}, status=400)
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=404)
 
         if request.user.role == 'DEPT_HEAD':
@@ -1311,12 +1472,17 @@ class StudentDocumentUploadView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response(
                 {'error': 'Student profile not found'},
                 status=status.HTTP_404_NOT_FOUND
+            )
+
+        if isinstance(student, PendingStudentRegistration) and student.is_expired:
+            return Response(
+                {'error': 'This registration expired after 3 days. Please register again.'},
+                status=status.HTTP_403_FORBIDDEN,
             )
         
         if student.payment_status != 'VERIFIED':
@@ -1337,9 +1503,29 @@ class StudentDocumentUploadView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        allowed_fields = ['grade_8_certificate', 'grade_12_certificate', 'transcript', 'other_documents']
+        allowed_fields = ['registration_document']
         updated = False
         uploaded_files = []
+
+        if student.registration_type == 'SENIOR' and student.year > 1:
+            national_id_number = str(request.data.get('national_id_number', '')).strip()
+            if not national_id_number:
+                return Response(
+                    {'error': 'Your existing student/ID number is required for students above Year 1'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            student.national_id_number = national_id_number
+            student.save(update_fields=['national_id_number'])
+
+        registration_document = request.FILES.get('registration_document')
+        if registration_document:
+            name = registration_document.name.lower()
+            content_type = getattr(registration_document, 'content_type', '')
+            if not name.endswith('.pdf') or content_type not in ('application/pdf', 'application/x-pdf'):
+                return Response(
+                    {'error': 'Only one PDF document bundle is allowed'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
         
         for field in allowed_fields:
             if field in request.FILES:
@@ -1822,8 +2008,8 @@ class RegisterView(generics.CreateAPIView):
         refresh = RefreshToken.for_user(user)
         
         if user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
+            student = get_student_record_for_user(user)
+            if student is not None:
                 send_notification(
                     recipient_roles=['REGISTRAR'],
                     title='📝 New Student Registration',
@@ -1831,8 +2017,6 @@ class RegisterView(generics.CreateAPIView):
                     notification_type='SYSTEM_ALERT',
                     link='/registrar/dashboard'
                 )
-            except StudentProfile.DoesNotExist:
-                pass
         
         return Response({
             'user': UserSerializer(user).data,
@@ -1916,6 +2100,16 @@ class LoginView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
         
         user = serializer.validated_data['user']
+
+        if PendingStudentRegistration.objects.filter(
+            user=user,
+            expires_at__lte=timezone.now(),
+        ).exists():
+            user.delete()
+            return Response({
+                'error': 'Registration expired',
+                'message': 'This registration expired after 3 days. Please register again.',
+            }, status=status.HTTP_403_FORBIDDEN)
         
         # ============================================================
         # ✅ NEW: BLOCK ADMIN FROM NORMAL LOGIN PAGE
@@ -1935,7 +2129,9 @@ class LoginView(APIView):
         if user.role == 'STUDENT':
             try:
                 from services.gamification import gamification_engine
-                gamification_engine.record_daily_login(user.student_profile)
+                student_record = get_student_record_for_user(user)
+                if isinstance(student_record, StudentProfile):
+                    gamification_engine.record_daily_login(student_record)
             except Exception:
                 logger.exception("Could not record student daily login for gamification")
         
@@ -2007,12 +2203,7 @@ class StudentProfileView(generics.RetrieveUpdateAPIView):
     permission_classes = [permissions.IsAuthenticated]
     
     def get_object(self):
-        try:
-            student, created = StudentProfile.objects.get_or_create(user=self.request.user)
-            return student
-        except Exception as e:
-            logger.error(f"Error getting student profile: {e}")
-            return None
+        return get_student_record_for_user(self.request.user)
     
     def patch(self, request, *args, **kwargs):
         student = self.get_object()
@@ -2160,16 +2351,57 @@ class RegistrarStudentListView(generics.ListAPIView):
     
     def list(self, request, *args, **kwargs):
         queryset = self.get_queryset()
-        serializer = self.get_serializer(queryset, many=True)
-        
-        total = queryset.count()
-        documents_uploaded = queryset.filter(documents_submitted=True).count()
-        documents_verified = queryset.filter(documents_verified=True).count()
-        activated = queryset.filter(is_enrolled=True).count()
-        pending_upload = queryset.filter(documents_submitted=False).count()
+        pending_queryset = PendingStudentRegistration.objects.none()
+        if request.user.role in ['REGISTRAR', 'ADMIN']:
+            pending_queryset = PendingStudentRegistration.objects.select_related('user').filter(
+                is_enrolled=False,
+            )
+            department_filter = request.query_params.get('department')
+            if department_filter:
+                pending_queryset = pending_queryset.filter(department=department_filter)
+            doc_status = request.query_params.get('doc_status')
+            if doc_status == 'uploaded':
+                pending_queryset = pending_queryset.filter(documents_submitted=True)
+            elif doc_status == 'verified':
+                pending_queryset = pending_queryset.filter(documents_verified=True)
+            elif doc_status == 'pending':
+                pending_queryset = pending_queryset.filter(documents_submitted=False)
+            if request.query_params.get('enrollment_status') == 'activated':
+                pending_queryset = pending_queryset.none()
+
+        results = []
+        for student in queryset:
+            data = dict(StudentProfileSerializer(
+                student,
+                context=self.get_serializer_context(),
+            ).data)
+            data['is_pending_registration'] = False
+            results.append(data)
+        for pending in pending_queryset:
+            data = dict(StudentProfileSerializer(
+                pending,
+                context=self.get_serializer_context(),
+            ).data)
+            data['id'] = -pending.id
+            data['is_pending_registration'] = True
+            data['registration_expires_at'] = pending.expires_at.isoformat()
+            results.append(data)
+
+        total = len(results)
+        documents_uploaded = sum(bool(student['documents_submitted']) for student in results)
+        documents_verified = sum(bool(student['documents_verified']) for student in results)
+        activated = sum(bool(student['is_enrolled']) for student in results)
+        pending_upload = sum(not student['documents_submitted'] for student in results)
+        ready_for_activation = sum(
+            student['documents_verified']
+            and student['payment_status'] == 'VERIFIED'
+            and bool(student['student_id'])
+            and not student['is_enrolled']
+            for student in results
+        )
         
         return Response({
-            'results': serializer.data,
+            'results': results,
             'count': total,
             'stats': {
                 'total': total,
@@ -2177,10 +2409,7 @@ class RegistrarStudentListView(generics.ListAPIView):
                 'documents_verified': documents_verified,
                 'activated': activated,
                 'pending_upload': pending_upload,
-                'ready_for_activation': queryset.filter(
-                    documents_verified=True, 
-                    is_enrolled=False
-                ).count()
+                'ready_for_activation': ready_for_activation,
             }
         })
 
@@ -2197,8 +2426,8 @@ class RegistrarStudentVerifyView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
         
         if student.payment_status != 'VERIFIED':
@@ -2214,6 +2443,20 @@ class RegistrarStudentVerifyView(APIView):
         if action == 'reject' and not reason:
             return Response(
                 {'error': 'A rejection reason is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        required_document_fields = (
+            ('registration_document',)
+            if student.registration_type != 'FRESH'
+            else ('grade_8_certificate', 'grade_12_certificate', 'transcript')
+        )
+        if not student.documents_submitted or any(
+            not getattr(student, field).name
+            for field in required_document_fields
+        ):
+            return Response(
+                {'error': 'The student must upload all required documents before review'},
                 status=status.HTTP_400_BAD_REQUEST
             )
         
@@ -2285,9 +2528,18 @@ class RegistrarStudentActivateView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if (
+            isinstance(student, PendingStudentRegistration)
+            and student.is_expired
+        ):
+            return Response(
+                {'error': 'This registration expired after 3 days. The student must register again.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         if student.payment_status != 'VERIFIED':
             return Response({'error': 'Payment not verified. Finance must verify payment first.'}, 
@@ -2305,13 +2557,17 @@ class RegistrarStudentActivateView(APIView):
             return Response({'error': 'Student account is already activated'}, 
                           status=status.HTTP_400_BAD_REQUEST)
         
-        student.is_enrolled = True
-        student.registration_complete = True
-        student.activated_at = timezone.now()
-        student.activated_by = request.user
-        student.save()
-        student.user.is_active = True
-        student.user.save()
+        with transaction.atomic():
+            if isinstance(student, PendingStudentRegistration):
+                student = promote_pending_student(student, request.user)
+            else:
+                student.is_enrolled = True
+                student.registration_complete = True
+                student.activated_at = timezone.now()
+                student.activated_by = request.user
+                student.save()
+            student.user.is_active = True
+            student.user.save(update_fields=['is_active'])
         
         send_notification(
             recipient_user=student.user,
@@ -2349,7 +2605,6 @@ class RegistrarGenerateIDView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        from django.db import transaction
         from analytics.models import IDSequence, SystemConfig
 
         prefix = SystemConfig.get_value('student_id_prefix', 'MAU')
@@ -2360,9 +2615,18 @@ class RegistrarGenerateIDView(APIView):
 
         try:
             with transaction.atomic():
-                student = StudentProfile.objects.select_for_update().get(id=student_id)
+                student = get_student_record_by_api_id(student_id, for_update=True)
+                if (
+                    isinstance(student, PendingStudentRegistration)
+                    and student.is_expired
+                ):
+                    return Response(
+                        {'error': 'This registration expired after 3 days. The student must register again.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                regenerate = str(request.data.get('regenerate', '')).lower() in ('1', 'true', 'yes') or request.data.get('action') == 'regenerate'
 
-                if student.student_id:
+                if student.student_id and not regenerate:
                     return Response({
                         'message': 'Student ID already exists',
                         'student_id': student.student_id,
@@ -2379,6 +2643,29 @@ class RegistrarGenerateIDView(APIView):
                         {'error': 'Documents must be verified before generating ID'},
                         status=status.HTTP_400_BAD_REQUEST
                     )
+
+                custom_id = str(request.data.get('student_id', request.data.get('custom_id', ''))).strip()
+                if custom_id:
+                    if student_id_in_use(custom_id, current_record=student):
+                        return Response(
+                            {'error': 'That student ID is already assigned to another student'},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+                    generated_id = custom_id
+                    student.student_id = generated_id
+                    student.save(update_fields=['student_id'])
+                    student_id = generated_id
+                    send_notification(
+                        recipient_user=student.user,
+                        title='🆔 Student ID Updated',
+                        message=f'Your Student ID has been updated to: {generated_id}.',
+                        notification_type='SYSTEM_ALERT',
+                        link='/profile'
+                    )
+                    return Response({
+                        'message': 'Student ID updated successfully',
+                        'student_id': generated_id,
+                    })
 
                 sequence = IDSequence.get_next_number(prefix=prefix, year=year)
                 department_code = (student.department or 'GEN')[:3].upper()
@@ -2400,17 +2687,21 @@ class RegistrarGenerateIDView(APIView):
                 if not generated_id:
                     generated_id = f'{prefix}{year}{str(sequence).zfill(6)}'
 
-                if StudentProfile.objects.filter(student_id=generated_id).exists():
+                if student_id_in_use(generated_id, current_record=student):
                     base_id = generated_id
                     generated_id = f'{base_id}-{student.id}'
                     collision = 1
-                    while StudentProfile.objects.filter(student_id=generated_id).exists():
+                    while student_id_in_use(generated_id, current_record=student):
                         collision += 1
                         generated_id = f'{base_id}-{student.id}-{collision}'
 
                 student.student_id = generated_id
                 student.save(update_fields=['student_id'])
-        except StudentProfile.DoesNotExist:
+        except (
+            ValueError,
+            StudentProfile.DoesNotExist,
+            PendingStudentRegistration.DoesNotExist,
+        ):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
 
         try:
@@ -2447,9 +2738,18 @@ class RegistrarNotifyStudentView(APIView):
             )
         
         try:
-            student = StudentProfile.objects.get(id=student_id)
-        except StudentProfile.DoesNotExist:
+            student = get_student_record_by_api_id(student_id)
+        except (ValueError, StudentProfile.DoesNotExist, PendingStudentRegistration.DoesNotExist):
             return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if (
+            isinstance(student, PendingStudentRegistration)
+            and student.is_expired
+        ):
+            return Response(
+                {'error': 'This registration expired after 3 days. The student must register again.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         if student.payment_status != 'VERIFIED':
             return Response(
@@ -2564,9 +2864,8 @@ class StudentDocumentUploadView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        try:
-            student = StudentProfile.objects.get(user=request.user)
-        except StudentProfile.DoesNotExist:
+        student = get_student_record_for_user(request.user)
+        if student is None:
             return Response(
                 {'error': 'Student profile not found'},
                 status=status.HTTP_404_NOT_FOUND
@@ -2584,21 +2883,89 @@ class StudentDocumentUploadView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        if student.documents_status in ['PENDING', 'APPROVED'] or student.documents_verified:
+        if isinstance(student, PendingStudentRegistration) and student.is_expired:
+            return Response(
+                {'error': 'This registration expired after 3 days. Please register again.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        uploaded_document_fields = (
+            'registration_document',
+            'grade_8_certificate',
+            'grade_12_certificate',
+            'transcript',
+            'other_documents',
+        )
+        has_uploaded_documents = any(
+            getattr(student, field).name
+            for field in uploaded_document_fields
+        )
+        if (
+            student.documents_status == 'APPROVED'
+            or student.documents_verified
+            or (student.documents_status == 'PENDING' and has_uploaded_documents)
+        ):
             return Response(
                 {'error': 'Documents are already pending review or approved'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        allowed_fields = ['grade_8_certificate', 'grade_12_certificate', 'transcript', 'other_documents']
-        updated = False
-        uploaded_files = []
-        
-        for field in allowed_fields:
-            if field in request.FILES:
-                setattr(student, field, request.FILES[field])
-                updated = True
-                uploaded_files.append(field)
+        is_non_freshman = student.registration_type != 'FRESH'
+        if student.documents_status == 'PENDING':
+            student.documents_submitted = False
+            student.documents_status = 'NOT_SUBMITTED'
+            student.save(update_fields=['documents_submitted', 'documents_status'])
+
+        if is_non_freshman:
+            national_id_number = str(request.data.get('national_id_number', '')).strip()
+
+            try:
+                cgpa = Decimal(str(request.data.get('cgpa', '')))
+                StudentProfile._meta.get_field('cgpa').clean(cgpa, student)
+            except (InvalidOperation, TypeError, ValidationError):
+                return Response(
+                    {'error': 'Enter a valid CGPA (up to two decimal places)'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if cgpa < 0:
+                return Response(
+                    {'error': 'CGPA cannot be negative'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            registration_document = request.FILES.get('registration_document')
+            if not registration_document:
+                return Response(
+                    {'error': 'Upload one PDF containing your supporting documents'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            name = registration_document.name.lower()
+            content_type = getattr(registration_document, 'content_type', '')
+            if not name.endswith('.pdf') or content_type not in ('application/pdf', 'application/x-pdf'):
+                return Response(
+                    {'error': 'Only one PDF document bundle is allowed'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if national_id_number:
+                student.national_id_number = national_id_number
+            student.cgpa = cgpa
+            student.registration_document = registration_document
+            uploaded_files = ['registration_document']
+        else:
+            allowed_fields = [
+                'grade_8_certificate',
+                'grade_12_certificate',
+                'transcript',
+                'other_documents',
+            ]
+            uploaded_files = []
+            for field in allowed_fields:
+                if field in request.FILES:
+                    setattr(student, field, request.FILES[field])
+                    uploaded_files.append(field)
+
+        updated = bool(uploaded_files)
         
         if updated:
             student.documents_submitted = True
@@ -3065,7 +3432,10 @@ class DeptHeadCourseListView(APIView):
                     'course_code': course.course_code,
                     'title': course.title,
                     'description': course.description or '',
+                    'class_credit_hours': course.class_credit_hours,
+                    'lab_credit_hours': course.lab_credit_hours,
                     'credit_hours': course.credit_hours,
+                    'year': course.year,
                     'semester': course.semester,
                     'capacity': course.capacity,
                     'instructor': course.instructor.id if course.instructor else None,

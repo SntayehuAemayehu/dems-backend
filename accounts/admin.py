@@ -2,7 +2,15 @@
 
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
-from .models import User, StudentProfile, TeacherProfile, Department, RegistrationConfig, PasswordResetOTP
+from .models import (
+    User,
+    StudentProfile,
+    PendingStudentRegistration,
+    TeacherProfile,
+    Department,
+    RegistrationConfig,
+    PasswordResetOTP,
+)
 
 
 class UserAdmin(BaseUserAdmin):
@@ -31,6 +39,14 @@ class StudentProfileAdmin(admin.ModelAdmin):
     list_filter = ('payment_status', 'department', 'gender', 'is_enrolled')
     search_fields = ('user__email', 'user__full_name', 'student_id')
     readonly_fields = ('enrollment_date', 'documents_verified_at', 'activated_at')
+
+
+@admin.register(PendingStudentRegistration)
+class PendingStudentRegistrationAdmin(admin.ModelAdmin):
+    list_display = ('user', 'department', 'payment_status', 'documents_status', 'registered_at', 'expires_at')
+    search_fields = ('user__email', 'user__full_name', 'student_id')
+    readonly_fields = ('registered_at', 'expires_at')
+    ordering = ('expires_at',)
 
 
 class TeacherProfileAdmin(admin.ModelAdmin):

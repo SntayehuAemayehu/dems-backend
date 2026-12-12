@@ -5,7 +5,14 @@ from django.db import models
 from django.utils import timezone
 from django.conf import settings 
 from decimal import Decimal
+from datetime import timedelta
 from cloudinary_storage.storage import RawMediaCloudinaryStorage
+
+
+def pending_registration_expiry():
+    return timezone.now() + timedelta(days=3)
+
+
 class UserManager(BaseUserManager):
     def create_user(self, email, password=None, **extra_fields):
         if not email:
@@ -77,6 +84,7 @@ class StudentProfile(AskMixin, models.Model):
 
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='student_profile')
     student_id = models.CharField(max_length=50, unique=True, null=True, blank=True, default=None)
+    national_id_number = models.CharField(max_length=100, null=True, blank=True)
     date_of_birth = models.DateField(null=True, blank=True)
     gender = models.CharField(max_length=10, choices=GENDER_CHOICES, null=True, blank=True)
     address = models.TextField(blank=True)
@@ -101,6 +109,7 @@ class StudentProfile(AskMixin, models.Model):
     grade_12_certificate = models.FileField(upload_to='student_documents/grade12/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
     transcript           = models.FileField(upload_to='student_documents/transcripts/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
     other_documents      = models.FileField(upload_to='student_documents/other/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
+    registration_document = models.FileField(upload_to='student_documents/registration/', storage=RawMediaCloudinaryStorage(), null=True, blank=True)
     documents_submitted = models.BooleanField(default=False)
     DOCUMENTS_STATUS_CHOICES = [
         ('NOT_SUBMITTED', 'Not Submitted'),
@@ -265,6 +274,114 @@ class StudentProfile(AskMixin, models.Model):
             ]),
         }
      
+class PendingStudentRegistration(models.Model):
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='pending_student_registration',
+    )
+    student_id = models.CharField(max_length=50, unique=True, null=True, blank=True, default=None)
+    national_id_number = models.CharField(max_length=100, null=True, blank=True)
+    date_of_birth = models.DateField(null=True, blank=True)
+    gender = models.CharField(max_length=10, choices=StudentProfile.GENDER_CHOICES, null=True, blank=True)
+    address = models.TextField(blank=True)
+    enrollment_date = models.DateField(default=timezone.now)
+    year = models.PositiveSmallIntegerField(default=1)
+    current_semester = models.IntegerField(default=1)
+    department = models.CharField(max_length=100, blank=True)
+    program = models.CharField(max_length=100, blank=True)
+    cgpa = models.DecimalField(max_digits=3, decimal_places=2, default=0.00)
+    total_credits = models.IntegerField(default=0)
+    payment_status = models.CharField(
+        max_length=20,
+        default='PENDING',
+        choices=StudentProfile.PAYMENT_STATUS_CHOICES,
+    )
+    documents_verified = models.BooleanField(default=False)
+    is_enrolled = models.BooleanField(default=False)
+    leaderboard_visible = models.BooleanField(default=True)
+    registration_type = models.CharField(
+        max_length=10,
+        choices=StudentProfile.REGISTRATION_TYPE_CHOICES,
+        default='FRESH',
+    )
+    grade_8_certificate = models.FileField(
+        upload_to='student_documents/grade8/',
+        storage=RawMediaCloudinaryStorage(),
+        null=True,
+        blank=True,
+    )
+    grade_12_certificate = models.FileField(
+        upload_to='student_documents/grade12/',
+        storage=RawMediaCloudinaryStorage(),
+        null=True,
+        blank=True,
+    )
+    transcript = models.FileField(
+        upload_to='student_documents/transcripts/',
+        storage=RawMediaCloudinaryStorage(),
+        null=True,
+        blank=True,
+    )
+    other_documents = models.FileField(
+        upload_to='student_documents/other/',
+        storage=RawMediaCloudinaryStorage(),
+        null=True,
+        blank=True,
+    )
+    registration_document = models.FileField(
+        upload_to='student_documents/registration/',
+        storage=RawMediaCloudinaryStorage(),
+        null=True,
+        blank=True,
+    )
+    documents_submitted = models.BooleanField(default=False)
+    documents_status = models.CharField(
+        max_length=20,
+        choices=StudentProfile.DOCUMENTS_STATUS_CHOICES,
+        default='NOT_SUBMITTED',
+    )
+    documents_rejection_reason = models.TextField(blank=True, default='')
+    documents_verified_at = models.DateTimeField(null=True, blank=True)
+    registration_complete = models.BooleanField(default=False)
+    notification_sent = models.BooleanField(default=False)
+    registration_year = models.IntegerField(null=True, blank=True)
+    registration_semester = models.CharField(max_length=10, null=True, blank=True)
+    registration_deadline = models.DateField(null=True, blank=True)
+    activated_at = models.DateTimeField(null=True, blank=True)
+    activated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='activated_pending_students',
+    )
+    registered_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(default=pending_registration_expiry, db_index=True)
+
+    class Meta:
+        ordering = ['expires_at']
+        verbose_name = 'pending student registration'
+        verbose_name_plural = 'pending student registrations'
+
+    def __str__(self):
+        return f'{self.user.email} - expires {self.expires_at:%Y-%m-%d %H:%M}'
+
+    @property
+    def is_expired(self):
+        return self.expires_at <= timezone.now()
+
+
+def get_student_record_for_user(user):
+    try:
+        return user.student_profile
+    except StudentProfile.DoesNotExist:
+        try:
+            return user.pending_student_registration
+        except PendingStudentRegistration.DoesNotExist:
+            return None
+
+
 class TeacherProfile(AskMixin, models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='teacher_profile')
     employee_id = models.CharField(max_length=50, unique=True, null=True, blank=True)
@@ -284,6 +401,8 @@ class Department(AskMixin, models.Model):
     head = models.OneToOneField(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='headed_department')
     description = models.TextField(blank=True)
     established_year = models.IntegerField(null=True, blank=True)
+    duration_years = models.PositiveSmallIntegerField(null=True, blank=True)
+    semesters_per_year = models.PositiveSmallIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     
     def __str__(self):
