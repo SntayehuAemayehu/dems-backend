@@ -69,15 +69,15 @@ class ExamListView(generics.ListCreateAPIView):
         if getattr(self.request.user, 'role', None) == 'STUDENT':
             try:
                 student = self.request.user.student_profile
-                context['course_grade_access'] = {
-                    course_id: percentage is not None and percentage >= 0
-                    for course_id, percentage in Enrollment.objects.filter(
+                context['course_enrollment_access'] = {
+                    course_id: True
+                    for course_id in Enrollment.objects.filter(
                         student=student,
                         status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
-                    ).values_list('course_id', 'percentage_score')
+                    ).values_list('course_id', flat=True)
                 }
             except StudentProfile.DoesNotExist:
-                context['course_grade_access'] = {}
+                context['course_enrollment_access'] = {}
         return context
     
     def get_queryset(self):
@@ -409,11 +409,6 @@ class StartExamView(APIView):
         ).first()
         if not enrollment:
             return Response({'error': 'You are not enrolled in this course'}, status=status.HTTP_400_BAD_REQUEST)
-        if enrollment.percentage_score is None or enrollment.percentage_score < 0:
-            return Response(
-                {'error': 'A recorded numeric course grade of 0 or higher is required to take exams.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
 
         if ExamAttempt.objects.filter(student=student, exam=exam, status__in=['IN_PROGRESS', 'SUBMITTED']).exists():
             return Response({'error': 'You have already taken this exam'}, status=status.HTTP_400_BAD_REQUEST)

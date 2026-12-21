@@ -82,7 +82,7 @@ class ExamSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         if not request or getattr(request.user, 'role', None) != 'STUDENT':
             return True
-        access_by_course = self.context.get('course_grade_access')
+        access_by_course = self.context.get('course_enrollment_access')
         if access_by_course is not None:
             return access_by_course.get(obj.course_id, False)
         try:
@@ -93,12 +93,12 @@ class ExamSerializer(serializers.ModelSerializer):
             )
         except (Enrollment.DoesNotExist, AttributeError):
             return False
-        return enrollment.percentage_score is not None and enrollment.percentage_score >= 0
+        return True
 
     def get_exam_access_reason(self, obj):
         if self.get_can_take_exam(obj):
             return ''
-        return 'A recorded numeric course grade of 0 or higher is required to take exams.'
+        return 'You must be enrolled in this course to take the exam.'
 
 
 class ExamAttemptSerializer(serializers.ModelSerializer):

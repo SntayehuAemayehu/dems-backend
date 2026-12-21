@@ -1424,10 +1424,18 @@ class StudentAllCourseGradesView(APIView):
         enrollments = Enrollment.objects.filter(
             student=student
         ).select_related('course')
+
+        grade_breakdowns = build_assessment_grade_breakdowns(
+            (enrollment.course_id, enrollment.student_id)
+            for enrollment in enrollments
+        )
         
         results = []
         for enrollment in enrollments:
             enrollment.update_course_grade()
+            assessment_grades = grade_breakdowns[
+                (enrollment.course_id, enrollment.student_id)
+            ]
             
             results.append({
                 'course_id': enrollment.course.id,
@@ -1440,6 +1448,13 @@ class StudentAllCourseGradesView(APIView):
                 'grade_letter': enrollment.grade_letter or 'NON',
                 'grade_points': float(enrollment.grade_points) if enrollment.grade_points else 0,
                 'status': enrollment.status,
+                'assessment_grades': {
+                    category: {
+                        'obtained': float(values['obtained']),
+                        'possible': float(values['possible']),
+                    }
+                    for category, values in assessment_grades.items()
+                },
             })
 
         student.update_cgpa()

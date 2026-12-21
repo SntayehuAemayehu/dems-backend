@@ -522,6 +522,62 @@ class StudentCourseContentTests(TestCase):
         self.assertEqual(response.data['year'], 3)
         self.assertEqual(response.data['semester'], 5)
 
+    def test_submitted_exam_and_teacher_edited_grade_appear_in_student_results(self):
+        teacher = User.objects.create_user(
+            email='results-teacher@example.com',
+            password='test-password',
+            full_name='Results Teacher',
+            role='TEACHER',
+        )
+        self.course.instructor = teacher
+        self.course.save(update_fields=['instructor'])
+        enrollment = Enrollment.objects.get(student=self.student, course=self.course)
+        exam = Exam.objects.create(
+            course=self.course,
+            title='Course Quiz',
+            exam_type='QUIZ',
+            start_time=timezone.now(),
+            end_time=timezone.now() + timezone.timedelta(hours=1),
+        )
+        ExamAttempt.objects.create(
+            student=self.student,
+            exam=exam,
+            status='SUBMITTED',
+            score=6,
+            total_marks=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+        student_results = self.client.get('/api/courses/my-grades/')
+        self.assertEqual(student_results.status_code, 200)
+        self.assertEqual(
+            student_results.data['courses'][0]['assessment_grades']['quiz'],
+            {'obtained': 6.0, 'possible': 10.0},
+        )
+
+        forbidden_edit = self.client.patch(
+            f'/api/courses/teacher/enrollments/{enrollment.id}/grades/',
+            {'category': 'quiz', 'marks_obtained': 8},
+            format='json',
+        )
+        self.assertEqual(forbidden_edit.status_code, 403)
+
+        self.client.force_authenticate(user=teacher)
+        teacher_edit = self.client.patch(
+            f'/api/courses/teacher/enrollments/{enrollment.id}/grades/',
+            {'category': 'quiz', 'marks_obtained': 8},
+            format='json',
+        )
+        self.assertEqual(teacher_edit.status_code, 200)
+
+        self.client.force_authenticate(user=self.user)
+        updated_student_results = self.client.get('/api/courses/my-grades/')
+        self.assertEqual(updated_student_results.status_code, 200)
+        self.assertEqual(
+            updated_student_results.data['courses'][0]['assessment_grades']['quiz'],
+            {'obtained': 8.0, 'possible': 10.0},
+        )
+
 
 class DepartmentHeadCourseEditTests(TestCase):
     def setUp(self):
