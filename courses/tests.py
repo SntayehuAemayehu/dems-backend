@@ -522,6 +522,55 @@ class StudentCourseContentTests(TestCase):
         self.assertEqual(response.data['year'], 3)
         self.assertEqual(response.data['semester'], 5)
 
+    def test_teacher_results_place_submitted_scores_in_their_assessment_categories(self):
+        teacher = User.objects.create_user(
+            email='category-teacher@example.com',
+            password='test-password',
+            full_name='Category Teacher',
+            role='TEACHER',
+        )
+        self.course.instructor = teacher
+        self.course.save(update_fields=['instructor'])
+
+        exam_results = (
+            ('QUIZ', 'Quiz', 7, 10),
+            ('MID', 'Mid', 8, 20),
+            ('FINAL', 'Final', 9, 30),
+        )
+        for exam_type, title, score, maximum in exam_results:
+            exam = Exam.objects.create(
+                course=self.course,
+                title=title,
+                exam_type=exam_type,
+                start_time=timezone.now(),
+                end_time=timezone.now() + timezone.timedelta(hours=1),
+            )
+            ExamAttempt.objects.create(
+                student=self.student,
+                exam=exam,
+                status='SUBMITTED',
+                score=score,
+                total_marks=maximum,
+            )
+
+        self.assignment.total_marks = 10
+        self.assignment.save(update_fields=['total_marks'])
+        AssignmentSubmission.objects.create(
+            assignment=self.assignment,
+            student=self.student,
+            marks_obtained=5,
+        )
+
+        self.client.force_authenticate(user=teacher)
+        response = self.client.get(f'/api/courses/teacher/course/{self.course.id}/grades/')
+
+        self.assertEqual(response.status_code, 200)
+        grades = response.data['students'][0]['assessment_grades']
+        self.assertEqual(grades['quiz'], {'obtained': 7.0, 'possible': 10.0})
+        self.assertEqual(grades['mid'], {'obtained': 8.0, 'possible': 20.0})
+        self.assertEqual(grades['final'], {'obtained': 9.0, 'possible': 30.0})
+        self.assertEqual(grades['assignment'], {'obtained': 5.0, 'possible': 10.0})
+
     def test_submitted_exam_and_teacher_edited_grade_appear_in_student_results(self):
         teacher = User.objects.create_user(
             email='results-teacher@example.com',

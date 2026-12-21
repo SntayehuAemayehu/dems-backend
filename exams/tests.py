@@ -132,11 +132,29 @@ class StartExamViewTests(TestCase):
         )
         self.assertEqual(submit_response.status_code, 200)
         self.assertEqual(float(submit_response.data['score']), 1)
+        attempt = ExamAttempt.objects.get(id=start_response.data['attempt_id'])
+        self.assertEqual(attempt.status, 'GRADED')
+        self.assertEqual(
+            self.client.post(f'/api/exams/{self.exam.id}/start/').status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                f'/api/exams/attempt/{attempt.id}/submit/',
+                {'answers': {str(self.question.id): self.question.correct_answer}},
+                format='json',
+            ).status_code,
+            400,
+        )
 
         results_response = self.client.get('/api/exams/results/')
         self.assertEqual(results_response.status_code, 200)
         self.assertEqual(len(results_response.data), 1)
         self.assertEqual(float(results_response.data[0]['score']), 1)
+
+        self.enrollment.refresh_from_db()
+        self.assertEqual(float(self.enrollment.total_marks_obtained), 1)
+        self.assertEqual(float(self.enrollment.total_marks_possible), 1)
 
         course_results_response = self.client.get('/api/courses/my-grades/')
         self.assertEqual(course_results_response.status_code, 200)

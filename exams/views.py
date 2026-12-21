@@ -410,7 +410,11 @@ class StartExamView(APIView):
         if not enrollment:
             return Response({'error': 'You are not enrolled in this course'}, status=status.HTTP_400_BAD_REQUEST)
 
-        if ExamAttempt.objects.filter(student=student, exam=exam, status__in=['IN_PROGRESS', 'SUBMITTED']).exists():
+        if ExamAttempt.objects.filter(
+            student=student,
+            exam=exam,
+            status__in=['IN_PROGRESS', 'SUBMITTED', 'GRADED'],
+        ).exists():
             return Response({'error': 'You have already taken this exam'}, status=status.HTTP_400_BAD_REQUEST)
 
         questions = exam.questions.all()
@@ -449,7 +453,7 @@ class SubmitExamView(APIView):
         except ExamAttempt.DoesNotExist:
             return Response({'error': 'Attempt not found'}, status=status.HTTP_404_NOT_FOUND)
         
-        if attempt.status == 'SUBMITTED':
+        if attempt.status in ('SUBMITTED', 'GRADED'):
             return Response({'error': 'Exam already submitted'}, status=status.HTTP_400_BAD_REQUEST)
         
         answers_data = request.data.get('answers', {})
@@ -480,19 +484,12 @@ class SubmitExamView(APIView):
                     feedback=''
                 )
             
-            attempt.status = 'SUBMITTED'
+            has_essay = exam.questions.filter(type='SHORT').exists()
+            attempt.status = 'SUBMITTED' if has_essay else 'GRADED'
             attempt.score = total_score
             attempt.total_marks = total_marks
-            
-            auto_graded_marks = sum(
-                float(q.marks) for q in exam.questions.all() if q.type in ['MCQ', 'TF']
-            )
-            if auto_graded_marks > 0:
-                attempt.percentage = (total_score / auto_graded_marks * 100) if auto_graded_marks > 0 else 0
-            else:
-                attempt.percentage = 0
-            
-            has_essay = exam.questions.filter(type='SHORT').exists()
+
+            attempt.percentage = (total_score / total_marks * 100) if total_marks > 0 else 0
             if not has_essay:
                 attempt.passed = attempt.percentage >= float(exam.passing_mark)
             else:
@@ -500,6 +497,14 @@ class SubmitExamView(APIView):
             
             attempt.answers = answers_data
             attempt.save()
+
+            if not has_essay:
+                enrollment = Enrollment.objects.filter(
+                    student=attempt.student,
+                    course=exam.course,
+                ).first()
+                if enrollment:
+                    enrollment.update_course_grade()
         
         send_notification(
             recipient_user=exam.created_by,
