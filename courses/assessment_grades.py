@@ -31,7 +31,7 @@ def build_assessment_grade_breakdowns(course_student_pairs):
     attempts = ExamAttempt.objects.filter(
         exam__course_id__in=course_ids,
         student_id__in=student_ids,
-        status__in=('SUBMITTED', 'GRADED'),
+        status__in=('SUBMITTED', 'GRADED', 'FLAGGED'),
         score__isnull=False,
     ).select_related('exam')
     for attempt in attempts:
