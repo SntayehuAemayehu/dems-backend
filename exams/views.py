@@ -41,6 +41,14 @@ def _can_manage_exam(exam, user):
     return user.role == 'ADMIN' or exam.course.instructor_id == user.id or exam.created_by_id == user.id
 
 
+def _student_accessible_exams(user):
+    return Exam.objects.filter(
+        is_published=True,
+        course__enrollments__student__user=user,
+        course__enrollments__status__in=COURSE_ACCESS_ENROLLMENT_STATUSES,
+    ).distinct().order_by('start_time', 'id')
+
+
 def _broadcast_exam_questions(exam):
     from asgiref.sync import async_to_sync
     from channels.layers import get_channel_layer
@@ -51,6 +59,50 @@ def _broadcast_exam_questions(exam):
             'type': 'exam_update',
             'questions': QuestionSerializer(exam.questions.order_by('order'), many=True).data,
         },
+    )
+
+
+def _mcq_answer_matches(question, student_answer):
+    """Match either option letters (A-D) or option text against the stored answer."""
+    student_answer = str(student_answer or '').strip()
+    correct_answer = str(question.correct_answer or '').strip()
+    if not student_answer or not correct_answer:
+        return False
+
+    if student_answer.upper() == correct_answer.upper():
+        return True
+
+    options = question.options
+    option_map = {}
+
+    if isinstance(options, dict):
+        option_map = {
+            str(letter).strip().upper(): str(value).strip()
+            for letter, value in options.items()
+            if value not in (None, '')
+        }
+    elif isinstance(options, list):
+        for index, value in enumerate(options):
+            if index >= 4:
+                break
+            if value not in (None, ''):
+                option_map[chr(ord('A') + index)] = str(value).strip()
+
+    student_letter = student_answer.upper()
+    if student_letter in option_map:
+        student_value = option_map[student_letter]
+    else:
+        student_value = student_answer
+
+    correct_letter = correct_answer.upper()
+    if correct_letter in option_map:
+        correct_value = option_map[correct_letter]
+    else:
+        correct_value = correct_answer
+
+    return (
+        student_letter == correct_letter
+        or student_value.upper() == correct_value.upper()
     )
 
 
@@ -90,19 +142,7 @@ class ExamListView(generics.ListCreateAPIView):
             ).distinct()
         
         elif user.role == 'STUDENT':
-            try:
-                student = StudentProfile.objects.get(user=user)
-                enrolled_courses = Enrollment.objects.filter(
-                    student=student, 
-                    status__in=COURSE_ACCESS_ENROLLMENT_STATUSES
-                ).values_list('course_id', flat=True)
-                
-                return Exam.objects.filter(
-                    course__in=enrolled_courses, 
-                    is_published=True
-                )
-            except StudentProfile.DoesNotExist:
-                return Exam.objects.none()
+            return _student_accessible_exams(user)
         
         elif user.role == 'DEPT_HEAD':
             try:
@@ -177,6 +217,11 @@ class ExamDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ExamSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        if getattr(self.request.user, 'role', None) == 'STUDENT':
+            return _student_accessible_exams(self.request.user)
+        return super().get_queryset()
+
     def update(self, request, *args, **kwargs):
         exam = self.get_object()
         if not _can_manage_exam(exam, request.user):
@@ -205,7 +250,10 @@ class QuestionView(generics.ListCreateAPIView):
     
     def get_queryset(self):
         exam_id = self.kwargs.get('exam_id')
-        return Question.objects.filter(exam_id=exam_id).order_by('order')
+        queryset = Question.objects.filter(exam_id=exam_id)
+        if getattr(self.request.user, 'role', None) == 'STUDENT':
+            queryset = queryset.filter(exam__in=_student_accessible_exams(self.request.user))
+        return queryset.order_by('order')
     
     def perform_create(self, serializer):
         exam_id = self.kwargs.get('exam_id')
@@ -467,7 +515,10 @@ class SubmitExamView(APIView):
                 student_answer = answers_data.get(str(question.id), '')
                 
                 if question.type in ['MCQ', 'TF']:
-                    is_correct = student_answer.strip().upper() == question.correct_answer.strip().upper()
+                    if question.type == 'MCQ':
+                        is_correct = _mcq_answer_matches(question, student_answer)
+                    else:
+                        is_correct = str(student_answer).strip().upper() == str(question.correct_answer).strip().upper()
                     marks_obtained = float(question.marks) if is_correct else 0
                     if is_correct:
                         total_score += marks_obtained

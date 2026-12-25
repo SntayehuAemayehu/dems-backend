@@ -247,7 +247,7 @@ class DepartmentSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'code', 'description', 'head', 'head_name',
             'established_year', 'duration_years', 'semesters_per_year',
-            'student_count',
+            'placement_min_cgpa', 'placement_capacity', 'student_count',
         ]
         extra_kwargs = {
             'head': {'required': False, 'allow_null': True},
@@ -255,6 +255,8 @@ class DepartmentSerializer(serializers.ModelSerializer):
             'established_year': {'required': False, 'allow_null': True},
             'duration_years': {'required': False, 'allow_null': True, 'min_value': 1, 'max_value': 5},
             'semesters_per_year': {'required': False, 'allow_null': True, 'min_value': 1, 'max_value': 3},
+            'placement_min_cgpa': {'required': False, 'min_value': 0, 'max_value': 4},
+            'placement_capacity': {'required': False, 'min_value': 0},
         }
     
     def get_head_name(self, obj):

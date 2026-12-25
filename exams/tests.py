@@ -105,6 +105,27 @@ class StartExamViewTests(TestCase):
         exams = response.data.get('results', response.data)
         self.assertIn(self.exam.id, [exam['id'] for exam in exams])
 
+    def test_student_without_course_enrollment_cannot_see_or_open_exam(self):
+        self.enrollment.status = 'DROPPED'
+        self.enrollment.save(update_fields=['status'])
+
+        list_response = self.client.get('/api/exams/')
+        self.assertEqual(list_response.status_code, 200)
+        exams = list_response.data.get('results', list_response.data)
+        self.assertNotIn(self.exam.id, [exam['id'] for exam in exams])
+
+        detail_response = self.client.get(f'/api/exams/{self.exam.id}/')
+        self.assertEqual(detail_response.status_code, 404)
+
+        question_response = self.client.get(f'/api/exams/{self.exam.id}/questions/')
+        self.assertEqual(question_response.status_code, 200)
+        questions = question_response.data.get('results', question_response.data)
+        self.assertEqual(questions, [])
+
+        start_response = self.client.post(f'/api/exams/{self.exam.id}/start/')
+        self.assertEqual(start_response.status_code, 400)
+        self.assertIn('not enrolled', start_response.data['error'])
+
     def test_student_exam_list_allows_enrolled_student_without_a_grade(self):
         self.enrollment.percentage_score = None
         self.enrollment.save(update_fields=['percentage_score'])
@@ -162,6 +183,28 @@ class StartExamViewTests(TestCase):
             course_results_response.data['courses'][0]['assessment_grades']['quiz'],
             {'obtained': 1.0, 'possible': 1.0},
         )
+
+    @patch('exams.views.send_notification')
+    def test_mcq_letter_answer_is_graded_against_option_letter_and_text(self, _send_notification):
+        self.question.type = 'MCQ'
+        self.question.options = ['Alpha', 'Beta', 'Gamma', 'Delta']
+        self.question.correct_answer = 'B'
+        self.question.save(update_fields=['type', 'options', 'correct_answer'])
+
+        start_response = self.client.post(f'/api/exams/{self.exam.id}/start/')
+        self.assertEqual(start_response.status_code, 200)
+
+        submit_response = self.client.post(
+            f"/api/exams/attempt/{start_response.data['attempt_id']}/submit/",
+            {'answers': {str(self.question.id): 'B'}},
+            format='json',
+        )
+
+        self.assertEqual(submit_response.status_code, 200)
+        self.assertEqual(float(submit_response.data['score']), 1)
+        answer = self.question.answer_set.get()
+        self.assertTrue(answer.is_correct)
+        self.assertEqual(float(answer.marks_obtained), 1)
 
     def test_student_exam_list_uses_enrollment_not_department_label(self):
         self.student.department = 'Different Department Label'

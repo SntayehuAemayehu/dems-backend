@@ -403,10 +403,77 @@ class Department(AskMixin, models.Model):
     established_year = models.IntegerField(null=True, blank=True)
     duration_years = models.PositiveSmallIntegerField(null=True, blank=True)
     semesters_per_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    placement_min_cgpa = models.DecimalField(max_digits=3, decimal_places=2, default=Decimal('1.75'))
+    placement_capacity = models.PositiveIntegerField(default=100)
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     
     def __str__(self):
         return self.name
+
+
+class DepartmentPlacement(models.Model):
+    STATUS_CHOICES = [
+        ('PENDING', 'Pending'),
+        ('APPROVED', 'Approved'),
+        ('REJECTED', 'Rejected'),
+    ]
+
+    student = models.OneToOneField(
+        StudentProfile,
+        on_delete=models.CASCADE,
+        related_name='department_placement',
+    )
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='PENDING')
+    assigned_department = models.ForeignKey(
+        Department,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='approved_placements',
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_department_placements',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['created_at']
+
+    def __str__(self):
+        return f"{self.student} - {self.status}"
+
+
+class DepartmentPlacementChoice(models.Model):
+    placement = models.ForeignKey(
+        DepartmentPlacement,
+        on_delete=models.CASCADE,
+        related_name='choices',
+    )
+    department = models.ForeignKey(Department, on_delete=models.CASCADE)
+    rank = models.PositiveSmallIntegerField()
+
+    class Meta:
+        ordering = ['rank']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['placement', 'department'],
+                name='uniq_placement_department_choice',
+            ),
+            models.UniqueConstraint(
+                fields=['placement', 'rank'],
+                name='uniq_placement_choice_rank',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.placement.student} - {self.rank}. {self.department.code}"
 
 
 class RegistrationConfig(models.Model):

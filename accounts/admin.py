@@ -8,6 +8,8 @@ from .models import (
     PendingStudentRegistration,
     TeacherProfile,
     Department,
+    DepartmentPlacement,
+    DepartmentPlacementChoice,
     RegistrationConfig,
     PasswordResetOTP,
 )
@@ -56,7 +58,7 @@ class TeacherProfileAdmin(admin.ModelAdmin):
 
 
 class DepartmentAdmin(admin.ModelAdmin):
-    list_display = ('name', 'code', 'head', 'established_year')
+    list_display = ('name', 'code', 'head', 'placement_min_cgpa', 'placement_capacity')
     search_fields = ('name', 'code')
 
 
@@ -70,6 +72,8 @@ admin.site.register(User, UserAdmin)
 admin.site.register(StudentProfile, StudentProfileAdmin)
 admin.site.register(TeacherProfile, TeacherProfileAdmin)
 admin.site.register(Department, DepartmentAdmin)
+admin.site.register(DepartmentPlacement)
+admin.site.register(DepartmentPlacementChoice)
 admin.site.register(RegistrationConfig, RegistrationConfigAdmin)
 @admin.register(PasswordResetOTP)
 class PasswordResetOTPAdmin(admin.ModelAdmin):

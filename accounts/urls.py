@@ -8,6 +8,12 @@ from .semester_registration import (
     RegistrarSemesterRegistrationView,
     StudentSemesterRegistrationView,
 )
+from .department_placement import (
+    RegistrarDepartmentPlacementDecisionView,
+    RegistrarDepartmentPlacementListView,
+    RegistrarDepartmentPlacementSettingsView,
+    StudentDepartmentPlacementView,
+)
 urlpatterns = [
     # Auth endpoints
     path('register/', views.RegisterView.as_view(), name='register'),
@@ -15,6 +21,10 @@ urlpatterns = [
     path('profile/', views.UserProfileView.as_view(), name='profile'),
     path('profile/student/', views.StudentProfileView.as_view(), name='student-profile'),
     path('semester-registration/', StudentSemesterRegistrationView.as_view(), name='semester-registration'),
+    path('student/department-placement/', StudentDepartmentPlacementView.as_view(), name='student-department-placement'),
+    path('registrar/department-placements/', RegistrarDepartmentPlacementListView.as_view(), name='registrar-department-placements'),
+    path('registrar/department-placements/<int:placement_id>/decision/', RegistrarDepartmentPlacementDecisionView.as_view(), name='registrar-department-placement-decision'),
+    path('registrar/departments/<int:department_id>/placement-settings/', RegistrarDepartmentPlacementSettingsView.as_view(), name='registrar-department-placement-settings'),
     path('registrar/semester-registrations/', RegistrarSemesterRegistrationListView.as_view(), name='registrar-semester-registrations'),
     path('registrar/semester-registrations/<int:student_id>/register/', RegistrarSemesterRegistrationView.as_view(), name='registrar-register-semester'),
     path('profile/teacher/', views.TeacherProfileView.as_view(), name='teacher-profile'),
